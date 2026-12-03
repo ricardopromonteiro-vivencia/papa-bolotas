@@ -128,10 +128,12 @@ export class SessionService {
    * 
    * @param sessionId - ID of the session to end
    * @param actualCash - Actual cash count from register
+   * @param cardTotal - Total paid by card (Multibanco), read from the card terminal. It is not in the
+   *   drawer, so the expected cash is the revenue minus this amount.
    * @returns Promise resolving to the updated Session with cash reconciliation
    * @throws SessionError if ending fails
    */
-  async endSession(sessionId: string, actualCash: number): Promise<Session> {
+  async endSession(sessionId: string, actualCash: number, cardTotal = 0): Promise<Session> {
     try {
       // Validate inputs
       if (!sessionId || sessionId.trim().length === 0) {
@@ -150,6 +152,14 @@ export class SessionService {
         );
       }
 
+      if (!Number.isFinite(cardTotal) || cardTotal < 0) {
+        throw new SessionError(
+          'O valor pago por Multibanco não pode ser negativo',
+          'INVALID_CARD_TOTAL',
+          400
+        );
+      }
+
       // Get session to verify it exists and is active
       const session = await this.getSession(sessionId);
       if (!session.isActive) {
@@ -161,7 +171,16 @@ export class SessionService {
       }
 
       // Calculate expected cash from orders
-      const expectedCash = await this.calculateExpectedCash(sessionId);
+      const revenue = await this.calculateExpectedCash(sessionId);
+      if (cardTotal > revenue + 0.005) {
+        throw new SessionError(
+          'O valor pago por Multibanco não pode ser superior à receita da sessão',
+          'CARD_TOTAL_TOO_HIGH',
+          400
+        );
+      }
+      // Cash expected in the drawer = revenue - paid by card
+      const expectedCash = Number((revenue - cardTotal).toFixed(2));
 
       // Calculate discrepancy
       const discrepancy = actualCash - expectedCash;

@@ -62,6 +62,7 @@ interface BleDeviceLike extends EventTarget {
   id: string;
   name?: string;
   gatt?: { connected: boolean; connect(): Promise<BleServerLike>; disconnect(): void };
+  watchAdvertisements?(options?: { signal?: AbortSignal }): Promise<void>;
 }
 interface BluetoothLike {
   requestDevice(options: { acceptAllDevices: boolean; optionalServices: string[] }): Promise<BleDeviceLike>;
@@ -343,6 +344,46 @@ class ThermalPrinter {
     this.bleDevice = null;
     this.bleChar = null;
     this.set({ connection: 'disconnected', error: message, paper: undefined });
+    // O Bluetooth LE perde-se com facilidade (impressora a dormir, fora de alcance): volta a tentar sozinho
+    if (this.saved()?.transport === 'bluetooth') this.scheduleReconnect();
+  }
+  private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  private reconnectAttempts = 0;
+  /** Novas tentativas de religação com intervalos crescentes (3 s, 6 s, 12 s, 24 s, 30 s). */
+  private scheduleReconnect() {
+    if (this.reconnectTimer || this.reconnectAttempts >= 5) return;
+    const delay = Math.min(3000 * 2 ** this.reconnectAttempts, 30000);
+    this.reconnectAttempts++;
+    this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = undefined;
+      await this.autoReconnect();
+      if (!this.isConnected() && this.saved()) this.scheduleReconnect();
+    }, delay);
+  }
+  /**
+   * Liga a uma impressora Bluetooth já autorizada. Se a ligação direta falhar (impressora a dormir ou
+   * fora de alcance), espera até 15 s que ela volte a anunciar-se e tenta de novo.
+   */
+  private async openSavedBluetooth(device: BleDeviceLike) {
+    try {
+      await this.openBluetooth(device);
+      return;
+    } catch (err) {
+      if (!device.watchAdvertisements) throw err;
+    }
+    const abort = new AbortController();
+    let onAd: () => void = () => undefined;
+    const found = new Promise<boolean>(resolve => {
+      onAd = () => resolve(true);
+      device.addEventListener('advertisementreceived', onAd);
+      setTimeout(() => resolve(false), 15000);
+      device.watchAdvertisements?.({ signal: abort.signal }).catch(() => resolve(false));
+    });
+    const seen = await found;
+    abort.abort();
+    device.removeEventListener('advertisementreceived', onAd);
+    if (!seen) throw new Error('A impressora Bluetooth não foi encontrada. Confirme que está ligada e perto do aparelho.');
+    await this.openBluetooth(device);
   }
 
   private saved(): SavedDevice | null {
@@ -376,8 +417,9 @@ class ThermalPrinter {
         } else if (saved.transport === 'bluetooth' && this.nav.bluetooth?.getDevices) {
           const devices = await this.nav.bluetooth.getDevices();
           const device = devices.find(d => d.id === saved.fingerprint && !claimed.has(d));
-          if (device) await this.openBluetooth(device);
+          if (device) await this.openSavedBluetooth(device);
         }
+        if (this.isConnected()) this.reconnectAttempts = 0;
       } catch (err) {
         console.warn(`Printer (${this.role}) auto-reconnect failed:`, err);
       }

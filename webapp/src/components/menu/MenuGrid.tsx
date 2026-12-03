@@ -146,9 +146,9 @@ export function MenuGrid({
 
   // Main render
   return (
-    <div className={`space-y-6 ${className}`}>
+    <div className={`space-y-3 ${className}`}>
       {/* Category Filter */}
-      <div className="sticky top-0 z-10 bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60 py-4 border-b">
+      <div className="sticky top-0 z-10 bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60 py-2 border-b">
         <CategoryFilter
           selectedCategory={selectedCategory}
           onSelectCategory={handleCategorySelect}
@@ -165,10 +165,10 @@ export function MenuGrid({
       {filteredItems.length > 0 ? (
         <div
           className={`
-            grid gap-4
-            grid-cols-1
-            sm:grid-cols-2
+            grid gap-3
+            grid-cols-2
             lg:grid-cols-3
+            2xl:grid-cols-4
           `}
           role="list"
           aria-label="Artigos do menu"

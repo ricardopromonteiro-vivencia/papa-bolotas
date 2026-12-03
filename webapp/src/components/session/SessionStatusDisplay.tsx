@@ -24,6 +24,8 @@ import type { Session, SalesReport } from '@/types';
  */
 interface SessionStatusDisplayProps {
   sessionId: string;
+  /** Versão estreita para o menu lateral: uma coluna, sem indicador de ligação, recolhida por omissão */
+  compact?: boolean;
 }
 
 /**
@@ -58,14 +60,17 @@ function formatDateTime(date: Date): string {
   }).format(date);
 }
 
-export function SessionStatusDisplay({ sessionId }: SessionStatusDisplayProps) {
+export function SessionStatusDisplay({ sessionId, compact = false }: SessionStatusDisplayProps) {
   const [session, setSession] = useState<Session | null>(null);
   const [statistics, setStatistics] = useState<SalesReport | null>(null);
   const [duration, setDuration] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   // Recolhido/expandido: fica lembrado neste aparelho
   const [collapsed, setCollapsed] = useState(() => {
-    try { return localStorage.getItem(COLLAPSED_KEY) === '1'; } catch { return false; }
+    try {
+      const stored = localStorage.getItem(COLLAPSED_KEY);
+      return stored === null ? compact : stored === '1';
+    } catch { return compact; }
   });
   const toggleCollapsed = () => {
     setCollapsed(prev => {
@@ -176,13 +181,13 @@ export function SessionStatusDisplay({ sessionId }: SessionStatusDisplayProps) {
 
   return (
     <div 
-      className="bg-white rounded-lg shadow-sm border border-gray-200 p-4"
+      className={`bg-white rounded-lg shadow-sm border border-gray-200 ${compact ? 'p-3' : 'p-4'}`}
       role="region"
       aria-label="Estado da sessão"
     >
       {/* Cabeçalho: clicar em "Estado da Sessão" recolhe/expande o quadro */}
       <div className={`flex items-center justify-between gap-3 ${collapsed ? '' : 'mb-4'}`}>
-        <h3 className="text-lg font-semibold text-gray-900">
+        <h3 className={`${compact ? 'text-sm' : 'text-lg'} font-semibold text-gray-900`}>
           <button
             type="button"
             onClick={toggleCollapsed}
@@ -200,6 +205,7 @@ export function SessionStatusDisplay({ sessionId }: SessionStatusDisplayProps) {
         </h3>
         
         {/* Connection Indicator */}
+        {!compact && (
         <div
           className={`
             flex items-center gap-2 px-3 py-1.5 rounded-full text-sm font-medium
@@ -223,12 +229,13 @@ export function SessionStatusDisplay({ sessionId }: SessionStatusDisplayProps) {
             {fullyConnected ? 'Online' : status.isOnline ? 'Problema na BD' : 'Offline'}
           </span>
         </div>
+        )}
       </div>
 
       {!collapsed && (
       <div id="session-status-details">
       {/* Session Information Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      <div className={`grid grid-cols-1 gap-4 ${compact ? '' : 'md:grid-cols-2'}`}>
         {/* Session Start Time */}
         <div className="flex items-start gap-3">
           <div className="p-2 bg-blue-50 rounded-lg">

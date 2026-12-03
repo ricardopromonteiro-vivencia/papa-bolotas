@@ -43,6 +43,7 @@ export function CashRegisterClosure({
   const [isLoading, setIsLoading] = useState(false);
   const [statistics, setStatistics] = useState<SalesReport | null>(null);
   const [actualCash, setActualCash] = useState<string>('');
+  const [cardTotal, setCardTotal] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
 
@@ -74,9 +75,32 @@ export function CashRegisterClosure({
   /**
    * Calculate expected cash from completed orders (excluding complimentary and cancelled)
    */
-  const calculateExpectedCash = (): number => {
+  const calculateRevenue = (): number => {
     if (!statistics) return 0;
     return statistics.totalRevenue;
+  };
+
+  /**
+   * Amount paid by card (Multibanco). Empty field counts as 0.
+   */
+  const getCardAmount = (): number => {
+    const card = parseFloat(cardTotal);
+    return isNaN(card) ? 0 : card;
+  };
+
+  /**
+   * Card amount must be >= 0 and cannot exceed the session revenue
+   */
+  const isValidCardTotal = (): boolean => {
+    const card = getCardAmount();
+    return card >= 0 && card <= calculateRevenue() + 0.005;
+  };
+
+  /**
+   * Expected cash in the drawer = revenue - paid by card
+   */
+  const calculateExpectedCash = (): number => {
+    return Number((calculateRevenue() - getCardAmount()).toFixed(2));
   };
 
   /**
@@ -93,7 +117,7 @@ export function CashRegisterClosure({
    */
   const isValidActualCash = (): boolean => {
     const actual = parseFloat(actualCash);
-    return !isNaN(actual) && actual >= 0;
+    return !isNaN(actual) && actual >= 0 && isValidCardTotal();
   };
 
   /**
@@ -110,7 +134,7 @@ export function CashRegisterClosure({
       }
 
       // Call SessionService to end the session
-      const closedSession = await sessionService.endSession(sessionId, actual);
+      const closedSession = await sessionService.endSession(sessionId, actual, getCardAmount());
 
       // Success callback
       if (onSuccess) {
@@ -131,6 +155,8 @@ export function CashRegisterClosure({
     }
   };
 
+  const revenue = calculateRevenue();
+  const cardAmount = getCardAmount();
   const expectedCash = calculateExpectedCash();
   const discrepancy = calculateDiscrepancy();
 
@@ -164,7 +190,7 @@ export function CashRegisterClosure({
               </div>
               <div>
                 <p className="text-sm text-gray-600">Receita Total</p>
-                <p className="text-xl font-bold">€{expectedCash.toFixed(2)}</p>
+                <p className="text-xl font-bold">€{revenue.toFixed(2)}</p>
               </div>
               <div>
                 <p className="text-sm text-gray-600">Pedidos de Oferta</p>
@@ -181,12 +207,36 @@ export function CashRegisterClosure({
           <div className="space-y-4">
             <h3 className="text-lg font-semibold">Reconciliação de Caixa</h3>
 
+            {/* Paid by card (Multibanco) */}
+            <div>
+              <Label htmlFor="cardTotal">Pago por Multibanco</Label>
+              <Input
+                id="cardTotal"
+                type="number"
+                inputMode="decimal"
+                step="0.01"
+                min="0"
+                placeholder="0.00"
+                value={cardTotal}
+                onChange={(e) => setCardTotal(e.target.value)}
+                className="text-xl font-semibold mt-2"
+              />
+              <p className="text-xs text-gray-500 mt-1">
+                Total indicado pelo terminal Multibanco. Este valor não está na gaveta.
+              </p>
+              {!isValidCardTotal() && (
+                <p className="text-xs text-red-600 mt-1">
+                  O valor Multibanco não pode ser negativo nem superior à receita (€{revenue.toFixed(2)}).
+                </p>
+              )}
+            </div>
+
             {/* Expected Cash */}
             <div className="bg-blue-50 p-4 rounded-lg">
               <Label className="text-sm text-blue-900">Dinheiro Esperado</Label>
               <p className="text-2xl font-bold text-blue-900">€{expectedCash.toFixed(2)}</p>
               <p className="text-xs text-blue-700 mt-1">
-                Com base em {statistics.completedOrders} pedidos concluídos
+                Receita €{revenue.toFixed(2)} − Multibanco €{cardAmount.toFixed(2)}. Com base em {statistics.completedOrders} pedidos concluídos
               </p>
             </div>
 
@@ -276,6 +326,8 @@ export function CashRegisterClosure({
                     <p>Tem a certeza de que pretende fechar a caixa?</p>
                     <div className="bg-gray-100 p-3 rounded mt-3 space-y-1">
                       <p className="font-semibold">Resumo:</p>
+                      <p>Receita: €{revenue.toFixed(2)}</p>
+                      <p>Multibanco: €{cardAmount.toFixed(2)}</p>
                       <p>Dinheiro Esperado: €{expectedCash.toFixed(2)}</p>
                       <p>Dinheiro Contado: €{parseFloat(actualCash).toFixed(2)}</p>
                       {discrepancy !== null && (

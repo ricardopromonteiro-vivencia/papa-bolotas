@@ -74,29 +74,29 @@ export function MenuItem({ item, onSelect, className = '' }: MenuItemProps) {
         }
       }}
     >
-      <CardContent className="p-4">
+      <CardContent className="p-3">
         {/* Item Name */}
-        <h3 className={`font-semibold text-lg mb-2 line-clamp-2 min-h-[56px] ${blocked ? 'line-through text-gray-500' : ''}`}>
+        <h3 className={`font-semibold text-sm sm:text-base leading-tight mb-2 line-clamp-2 min-h-[2.5rem] ${blocked ? 'line-through text-gray-500' : ''}`}>
           {item.name}
         </h3>
 
         {/* Price and Stock Row */}
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-end justify-between gap-x-2 gap-y-0.5">
           {/* Price */}
-          <div className="text-2xl font-bold text-primary">
+          <div className="text-xl font-bold text-primary">
             €{item.price.toFixed(2)}
           </div>
 
           {/* Estado: esgotado / stock */}
           {blocked ? (
-            <div className="flex items-center gap-1 text-sm font-semibold text-red-700">
+            <div className="flex items-center gap-1 text-xs font-semibold text-red-700">
               <Ban className="h-4 w-4" aria-hidden="true" />
               <span>Esgotado</span>
             </div>
           ) : hasStock ? (
             <div
               className={`
-                flex items-center gap-1 text-sm font-medium
+                flex items-center gap-1 text-xs font-medium
                 ${item.stockLevel < 5 ? 'text-amber-700' : 'text-muted-foreground'}
               `}
             >
@@ -110,7 +110,7 @@ export function MenuItem({ item, onSelect, className = '' }: MenuItemProps) {
 
         {/* Porque está esgotado */}
         {blocked && (
-          <div className="mt-2 text-xs text-red-700 font-medium">
+          <div className="mt-1 text-[11px] leading-tight text-red-700 font-medium">
             {blockedByHand ? 'Bloqueado nas Definições' : 'Stock a 0 — reponha na página Stock'}
           </div>
         )}

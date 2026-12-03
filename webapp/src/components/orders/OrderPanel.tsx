@@ -255,7 +255,9 @@ export const OrderPanel = forwardRef<OrderPanelRef, OrderPanelProps>(
   }));
 
   return (
-    <div className="@container bg-white rounded-lg shadow p-4 @md:p-6 space-y-4">
+    <div className="@container bg-white flex flex-col flex-1 min-h-0">
+      {/* Zona com scroll: cabeçalho, artigos e observações */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
       <div className="flex items-center justify-between">
         <h2 className="text-2xl font-bold">Pedido Atual</h2>
         {hasItems && (
@@ -272,9 +274,9 @@ export const OrderPanel = forwardRef<OrderPanelRef, OrderPanelProps>(
       </div>
 
       {/* Order Items List */}
-      <div className="space-y-2 min-h-[200px]">
+      <div className="space-y-2 min-h-[96px] md:min-h-[200px]">
         {currentItems.length === 0 ? (
-          <div className="flex items-center justify-center h-[200px] text-gray-400">
+          <div className="flex items-center justify-center h-24 md:h-[200px] text-gray-400">
             <p>Sem artigos no pedido</p>
           </div>
         ) : (
@@ -319,8 +321,12 @@ export const OrderPanel = forwardRef<OrderPanelRef, OrderPanelProps>(
         />
       </div>
 
+      </div>
+
+      {/* Rodapé fixo: total e botões de registo ficam sempre visíveis */}
+      <div className="shrink-0 border-t bg-white p-4 space-y-3 shadow-[0_-4px_8px_-4px_rgba(0,0,0,0.12)]">
       {/* Total */}
-      <div className="border-t pt-4">
+      <div>
         <div className="flex justify-between items-center text-xl font-bold">
           <span>Total:</span>
           <span>€{total.toFixed(2)}</span>
@@ -342,12 +348,12 @@ export const OrderPanel = forwardRef<OrderPanelRef, OrderPanelProps>(
 
       {/* Botões: empilhados quando o painel é estreito, lado a lado quando há espaço
           (container query: depende da largura do painel, não do ecrã) */}
-      <div className="grid grid-cols-1 @md:grid-cols-3 gap-2">
+      <div className="grid grid-cols-3 md:grid-cols-1 gap-2">
         <Button
           onClick={() => handleRegisterOrder(false)}
           disabled={!hasItems || isRegistering}
           size="lg"
-          className="w-full h-auto min-h-11 py-2 whitespace-normal leading-tight"
+          className="w-full h-auto min-h-11 py-2 px-2 text-xs md:text-sm whitespace-normal leading-tight"
         >
           {pendingAction === 'order' ? 'A registar...' : 'Registar Pedido'}
         </Button>
@@ -357,9 +363,9 @@ export const OrderPanel = forwardRef<OrderPanelRef, OrderPanelProps>(
           disabled={!hasItems || isRegistering}
           variant="secondary"
           size="lg"
-          className="w-full h-auto min-h-11 py-2 whitespace-normal leading-tight"
+          className="w-full h-auto min-h-11 py-2 px-2 text-xs md:text-sm whitespace-normal leading-tight"
         >
-          <Printer className="h-4 w-4 mr-2 shrink-0" />
+          <Printer className="hidden md:block h-4 w-4 mr-2 shrink-0" />
           {pendingAction === 'print' ? 'A registar...' : 'Registar e Imprimir'}
         </Button>
 
@@ -368,11 +374,12 @@ export const OrderPanel = forwardRef<OrderPanelRef, OrderPanelProps>(
           disabled={!hasItems || isRegistering}
           variant="outline"
           size="lg"
-          className="w-full h-auto min-h-11 py-2 whitespace-normal leading-tight"
+          className="w-full h-auto min-h-11 py-2 px-2 text-xs md:text-sm whitespace-normal leading-tight"
         >
-          <Gift className="h-4 w-4 mr-2 shrink-0" />
+          <Gift className="hidden md:block h-4 w-4 mr-2 shrink-0" />
           {pendingAction === 'offer' ? 'A registar...' : 'Registar Oferta'}
         </Button>
+      </div>
       </div>
     </div>
   );

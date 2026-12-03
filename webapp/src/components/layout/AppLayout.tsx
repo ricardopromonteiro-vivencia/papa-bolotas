@@ -8,6 +8,9 @@ import { useState } from 'react';
 import { NavLink, useNavigate, Outlet } from 'react-router-dom';
 import { useAuth } from '@/hooks/useAuth';
 import { SyncStatusIndicator } from '@/components/sync';
+import { SessionStatusDisplay } from '@/components/session/SessionStatusDisplay';
+import { PrinterStatusCard, PrinterIconButton, usePrinterAutoReconnect } from '@/components/printer/PrinterStatus';
+import { useSessionStore } from '@/store';
 import {
   ShoppingCart,
   Package,
@@ -27,8 +30,20 @@ const NAV_ITEMS = [
   { to: '/settings', icon: Settings,     label: 'Definições'},
 ];
 
+/** Estado da sessão e das impressoras, mostrado no menu lateral em qualquer página */
+function SidebarStatus() {
+  const sessionId = useSessionStore(s => s.sessionId);
+  return (
+    <div className="space-y-2">
+      {sessionId && <SessionStatusDisplay sessionId={sessionId} compact />}
+      <PrinterStatusCard className="w-full" />
+    </div>
+  );
+}
+
 export function AppLayout() {
   const { user, logout } = useAuth();
+  usePrinterAutoReconnect();
   const navigate = useNavigate();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -93,6 +108,17 @@ export function AppLayout() {
           ))}
         </nav>
 
+        {/* Estado da sessão e impressoras */}
+        <div className="px-3 pb-3 overflow-y-auto shrink min-h-0">
+          {sidebarCollapsed ? (
+            <div className="flex justify-center">
+              <PrinterIconButton />
+            </div>
+          ) : (
+            <SidebarStatus />
+          )}
+        </div>
+
         {/* Footer */}
         <div className="p-3 border-t border-gray-100 space-y-2">
           {!sidebarCollapsed && <SyncStatusIndicator size="sm" />}
@@ -134,7 +160,7 @@ export function AppLayout() {
                   <X className="h-5 w-5" />
                 </button>
               </div>
-              <nav className="flex-1 p-3 space-y-1">
+              <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
                 {NAV_ITEMS.map(({ to, icon: Icon, label }) => (
                   <NavLink
                     key={to}
@@ -154,6 +180,9 @@ export function AppLayout() {
                   </NavLink>
                 ))}
               </nav>
+              <div className="px-3 pb-3 overflow-y-auto shrink min-h-0">
+                <SidebarStatus />
+              </div>
               <div className="p-3 border-t space-y-2">
                 <SyncStatusIndicator size="sm" />
                 <button

@@ -77,6 +77,54 @@ function StatusLine({ state }: { state: PrinterState }) {
   );
 }
 
+/**
+ * Liga automaticamente às impressoras usadas da última vez: ao abrir a app e sempre que ela volta a ficar
+ * visível ou a rede volta. Deve ser usado uma só vez, no layout da app.
+ */
+export function usePrinterAutoReconnect() {
+  useEffect(() => {
+    autoReconnectPrinters();
+    const retry = () => {
+      if (document.visibilityState === 'visible') autoReconnectPrinters();
+    };
+    document.addEventListener('visibilitychange', retry);
+    window.addEventListener('online', retry);
+    return () => {
+      document.removeEventListener('visibilitychange', retry);
+      window.removeEventListener('online', retry);
+    };
+  }, []);
+}
+
+/** Só o ícone com o estado (menu lateral recolhido); abre a janela de detalhe ao clicar. */
+export function PrinterIconButton({ className }: { className?: string }) {
+  const customer = usePrinter('customer');
+  const kitchen = usePrinter('kitchen');
+  const [open, setOpen] = useState(false);
+  const anyOn = isOn(customer) || isOn(kitchen);
+  const warning = paperWarning(customer) || paperWarning(kitchen);
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        className={cn('relative flex items-center justify-center rounded-lg p-2 hover:bg-gray-100', className)}
+        title="Estado das impressoras"
+        aria-label="Estado das impressoras"
+      >
+        <Printer className="h-5 w-5 text-gray-600" />
+        <span
+          className={cn(
+            'absolute right-1 top-1 h-2.5 w-2.5 rounded-full border border-white',
+            warning ? 'bg-red-500' : anyOn ? 'bg-green-500' : 'bg-gray-300'
+          )}
+        />
+      </button>
+      <PrinterDialog open={open} onOpenChange={setOpen} />
+    </>
+  );
+}
+
 /** Quadro compacto com o estado das duas impressoras; abre a janela de detalhe ao clicar. */
 export function PrinterStatusCard({ className }: { className?: string }) {
   const customer = usePrinter('customer');
@@ -84,11 +132,6 @@ export function PrinterStatusCard({ className }: { className?: string }) {
   const [open, setOpen] = useState(false);
   const warning = paperWarning(customer) || paperWarning(kitchen);
   const anyOn = isOn(customer) || isOn(kitchen);
-
-  // Liga automaticamente às impressoras autorizadas da última vez
-  useEffect(() => {
-    autoReconnectPrinters();
-  }, []);
 
   return (
     <>

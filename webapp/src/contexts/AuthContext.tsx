@@ -11,7 +11,8 @@
  */
 
 import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
-import { authService } from '@/services/auth.service';
+import { authService, AuthenticationError } from '@/services/auth.service';
+import { warmOfflineCache } from '@/lib/offline-cache';
 import { User, AuthSession } from '@/types';
 
 /**
@@ -119,6 +120,11 @@ export function AuthProvider({ children }: AuthProviderProps) {
           await refreshSession();
         } catch (error) {
           console.error('Auto-refresh failed:', error);
+          // Sem internet não se termina a sessão: tenta de novo daqui a pouco
+          if (error instanceof AuthenticationError && error.code === 'NETWORK') {
+            refreshTimerRef.current = setTimeout(() => { void refreshSession().catch(() => undefined); }, 2 * 60 * 1000);
+            return;
+          }
           // On refresh failure, clear auth state (session expired)
           handleLogout();
         }
@@ -161,6 +167,10 @@ export function AuthProvider({ children }: AuthProviderProps) {
       }
     } catch (error) {
       console.error('Failed to refresh session:', error);
+      // Sem internet: mantém a sessão
+      if (error instanceof AuthenticationError && error.code === 'NETWORK') {
+        throw error;
+      }
       // Clear auth state on refresh failure
       handleLogout();
       throw error;
@@ -185,6 +195,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
 
       // Setup auto-refresh for new session
       setupAutoRefresh(authSession);
+      void warmOfflineCache(authSession);
 
       if (import.meta.env.DEV) {
         console.log('Login successful, auth state updated');
@@ -271,6 +282,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
             setUser(restoredSession.user);
             setSession(restoredSession);
             setupAutoRefresh(restoredSession);
+            void warmOfflineCache(restoredSession);
 
             if (import.meta.env.DEV) {
               console.log('Restored authentication state');
@@ -322,6 +334,41 @@ export function AuthProvider({ children }: AuthProviderProps) {
       clearRefreshTimer();
     };
   }, [setupAutoRefresh, handleLogout, clearRefreshTimer]);
+
+  /**
+   * Sessão restaurada ou criada sem internet (sem token): quando a ligação volta, procura a sessão
+   * Supabase real. Se não existir (login feito offline), pede novo início de sessão, porque sem ela
+   * os dados guardados no aparelho não se conseguem sincronizar.
+   */
+  const sessionRef = useRef<AuthSession | null>(null);
+  sessionRef.current = session;
+  useEffect(() => {
+    let checking = false;
+    const check = async () => {
+      const current = sessionRef.current;
+      if (checking || !current || current.accessToken || !navigator.onLine) return;
+      checking = true;
+      try {
+        const { session: live, networkError } = await authService.getLiveSession();
+        if (live) {
+          setSession(live);
+          setUser(live.user);
+          setupAutoRefresh(live);
+        } else if (!networkError) {
+          try { sessionStorage.setItem('papa-bolotas.reloginNotice', '1'); } catch { /* ignorar */ }
+          handleLogout();
+        }
+      } finally {
+        checking = false;
+      }
+    };
+    window.addEventListener('online', check);
+    const timer = setInterval(check, 10000);
+    return () => {
+      window.removeEventListener('online', check);
+      clearInterval(timer);
+    };
+  }, [setupAutoRefresh, handleLogout]);
 
   /**
    * Cleanup refresh timer on unmount

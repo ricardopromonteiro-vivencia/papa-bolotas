@@ -15,6 +15,7 @@
 
 import { supabase } from '@/lib/supabase';
 import { db } from '@/lib/db';
+import { syncService } from './sync.service';
 import { env } from '@/config/env';
 import { 
   Order, 
@@ -689,7 +690,7 @@ export class OrderService {
         });
 
         // Record stock adjustment
-        await db.stockAdjustments.add({
+        const adjustment = {
           id: crypto.randomUUID(),
           menuItemId: menuItem.id,
           adjustmentType: AdjustmentType.CANCELLATION,
@@ -698,28 +699,31 @@ export class OrderService {
           newLevel: newStockLevel,
           reason: `Pedido #${order.orderNumber} cancelado`,
           createdAt: new Date(),
+        };
+        await db.stockAdjustments.add(adjustment);
+
+        // Fila de sincronização: segue para o servidor quando houver ligação (ou já, se houver)
+        await db.syncQueue.add({
+          id: crypto.randomUUID(),
+          entityType: 'menu_items',
+          entityId: menuItem.id,
+          operation: 'update' as any,
+          data: { stockLevel: newStockLevel },
+          timestamp: new Date(),
+          retryCount: 0,
+          status: 'pending' as any,
         });
-
-        // Sync to Supabase if online
-        if (this.isOnline()) {
-          try {
-            await this.retryWithBackoff(async () => {
-              const { error } = await supabase
-                .from('menu_items')
-                .update({ 
-                  stock_level: newStockLevel,
-                  updated_at: new Date().toISOString(),
-                })
-                .eq('id', menuItem.id);
-
-              if (error) throw error;
-            });
-          } catch (error) {
-            console.warn('Failed to sync stock restoration to Supabase:', error);
-          }
-        }
+        await db.syncQueue.add({
+          id: crypto.randomUUID(),
+          entityType: 'stock_adjustments',
+          entityId: adjustment.id,
+          operation: 'create' as any,
+          data: adjustment,
+          timestamp: new Date(),
+          retryCount: 0,
+          status: 'pending' as any,
+        });
       }
-
       // Update order as cancelled
       const cancelledAt = new Date();
       await db.orders.update(orderId, {
@@ -729,38 +733,18 @@ export class OrderService {
         cancelledBy,
       });
 
-      // Sync to Supabase if online
-      if (this.isOnline()) {
-        try {
-          await this.retryWithBackoff(async () => {
-            const { error } = await supabase
-              .from('orders')
-              .update({
-                is_cancelled: true,
-                total: 0,
-                cancelled_at: cancelledAt.toISOString(),
-                cancelled_by: cancelledBy,
-              })
-              .eq('id', orderId);
-
-            if (error) throw error;
-          });
-        } catch (error) {
-          console.warn('Failed to sync order cancellation to Supabase:', error);
-          
-          // Queue for later sync
-          await db.syncQueue.add({
-            id: crypto.randomUUID(),
-            entityType: 'orders',
-            entityId: orderId,
-            operation: 'update' as any,
-            data: { isCancelled: true, total: 0, cancelledAt, cancelledBy },
-            timestamp: new Date(),
-            retryCount: 0,
-            status: 'pending' as any,
-          });
-        }
-      }
+      // Fila de sincronização (envia já, se houver ligação)
+      await db.syncQueue.add({
+        id: crypto.randomUUID(),
+        entityType: 'orders',
+        entityId: orderId,
+        operation: 'update' as any,
+        data: { isCancelled: true, total: 0, cancelledAt, cancelledBy },
+        timestamp: new Date(),
+        retryCount: 0,
+        status: 'pending' as any,
+      });
+      syncService.requestSync();
     } catch (error) {
       if (error instanceof OrderServiceError) {
         throw error;

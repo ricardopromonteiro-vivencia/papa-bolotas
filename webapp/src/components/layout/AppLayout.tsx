@@ -46,7 +46,8 @@ export function AppLayout() {
   usePrinterAutoReconnect();
   const navigate = useNavigate();
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  // Em ecrãs estreitos (tablet na vertical) o menu arranca recolhido para dar espaço aos artigos
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => typeof window !== 'undefined' && window.innerWidth < 1100);
 
   const handleLogout = async () => {
     await logout();
@@ -54,7 +55,7 @@ export function AppLayout() {
   };
 
   return (
-    <div className="flex h-screen bg-gray-50 overflow-hidden">
+    <div className="flex h-screen h-dvh bg-gray-50 overflow-hidden">
       {/* ── Desktop Sidebar ── */}
       <aside className={cn(
         "hidden md:flex flex-col bg-white border-r border-gray-200 shrink-0 transition-all duration-300",

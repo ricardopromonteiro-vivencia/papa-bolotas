@@ -31,9 +31,14 @@ body {
   -moz-osx-font-smoothing: grayscale;
   min-width: 320px;
   min-height: 100vh;
+  min-height: 100dvh;
+  /* Tablet/telemóvel: sem zoom por duplo toque e sem recarregar a página ao arrastar para baixo */
+  touch-action: manipulation;
+  overscroll-behavior-y: none;
 }
 
 #root {
   width: 100%;
   min-height: 100vh;
+  min-height: 100dvh;
 }

@@ -14,6 +14,14 @@
 import { supabase } from '@/lib/supabase';
 import { User, AuthSession, UserRole } from '@/types';
 import type { Session as SupabaseSession, AuthError } from '@supabase/supabase-js';
+import {
+  saveOfflineCredentials,
+  verifyOfflineCredentials,
+  saveOfflineSession,
+  loadOfflineSession,
+  clearOfflineSession,
+  isNetworkError,
+} from '@/lib/offline-auth';
 
 /**
  * Custom error class for authentication failures
@@ -86,6 +94,11 @@ export class AuthService {
         );
       }
 
+      // Sem internet: entra com as credenciais guardadas da última vez
+      if (!navigator.onLine) {
+        return await this.offlineLogin(username, password);
+      }
+
       // Attempt sign in with Supabase
       const { data, error } = await supabase.auth.signInWithPassword({
         email: username, // Supabase uses email, but we call it username in the UI
@@ -94,6 +107,10 @@ export class AuthService {
 
       // Handle authentication errors
       if (error) {
+        // Servidor inalcançável (ex.: Wi-Fi sem internet): tenta o login offline
+        if (isNetworkError(error)) {
+          return await this.offlineLogin(username, password);
+        }
         throw this.mapAuthError(error);
       }
 
@@ -108,6 +125,10 @@ export class AuthService {
 
       // Map Supabase session to our AuthSession format
       const authSession = mapSupabaseSession(data.session);
+
+      // Guarda o necessário para voltar a entrar sem internet
+      await saveOfflineCredentials(username, password, authSession.user);
+      saveOfflineSession(authSession.user);
 
       // Log successful authentication (for audit trail)
       if (import.meta.env.DEV) {
@@ -146,6 +167,7 @@ export class AuthService {
    * @throws AuthenticationError if logout fails
    */
   async logout(): Promise<void> {
+    clearOfflineSession();
     try {
       const { error } = await supabase.auth.signOut();
 
@@ -237,17 +259,92 @@ export class AuthService {
     try {
       const { data: { session }, error } = await supabase.auth.getSession();
 
-      if (error) {
-        console.error('Error getting current session:', error);
-        return null;
+      if (session && !error) {
+        this.networkFailed = false;
+        const mapped = mapSupabaseSession(session);
+        saveOfflineSession(mapped.user);
+        return mapped;
       }
 
-      return session ? mapSupabaseSession(session) : null;
-
+      if (error) {
+        console.error('Error getting current session:', error);
+        this.networkFailed = isNetworkError(error);
+      }
+      // Sem internet não é possível renovar o token: usa a última sessão guardada
+      return this.restoreOfflineSession();
     } catch (error) {
       console.error('Error getting current session:', error);
-      return null;
+      this.networkFailed = isNetworkError(error);
+      return this.restoreOfflineSession();
     }
+  }
+
+  /** true quando o último pedido ao Supabase falhou por falta de rede, mesmo com o browser "online" */
+  private networkFailed = false;
+
+  /**
+   * Sessão guardada neste aparelho. Só é usada sem ligação à internet. Uma sessão criada por login
+   * offline deixa de valer quando a ligação volta (é preciso entrar online para poder sincronizar).
+   */
+  private restoreOfflineSession(): AuthSession | null {
+    if (navigator.onLine && !this.networkFailed) return null;
+    const stored = loadOfflineSession();
+    if (!stored) return null;
+    return {
+      user: stored.user,
+      accessToken: '',
+      refreshToken: '',
+      expiresAt: new Date(Date.now() + 12 * 60 * 60 * 1000),
+    };
+  }
+
+  /**
+   * Sessão Supabase real (com token), sem recorrer à sessão guardada offline.
+   * `networkError` indica que não foi possível confirmar por falta de rede.
+   */
+  async getLiveSession(): Promise<{ session: AuthSession | null; networkError: boolean }> {
+    try {
+      if (!navigator.onLine) return { session: null, networkError: true };
+      const { data: { session }, error } = await supabase.auth.getSession();
+      if (session && !error) {
+        this.networkFailed = false;
+        const mapped = mapSupabaseSession(session);
+        saveOfflineSession(mapped.user);
+        return { session: mapped, networkError: false };
+      }
+      const networkError = !!error && isNetworkError(error);
+      this.networkFailed = networkError;
+      return { session: null, networkError };
+    } catch (error) {
+      const networkError = isNetworkError(error);
+      this.networkFailed = networkError;
+      return { session: null, networkError };
+    }
+  }
+  /** Cria uma sessão local a partir das credenciais guardadas (sem internet). */
+  private async offlineLogin(username: string, password: string): Promise<AuthSession> {
+    const result = await verifyOfflineCredentials(username, password);
+    if (!result.ok) {
+      if (result.reason === 'no-credentials') {
+        throw new AuthenticationError(
+          'Sem ligação à internet. O primeiro início de sessão neste aparelho precisa de internet.',
+          'OFFLINE_NO_CREDENTIALS',
+          503
+        );
+      }
+      throw new AuthenticationError(
+        'Nome de utilizador ou palavra-passe inválidos',
+        'invalid_credentials',
+        401
+      );
+    }
+    saveOfflineSession(result.user, true);
+    return {
+      user: result.user,
+      accessToken: '',
+      refreshToken: '',
+      expiresAt: new Date(Date.now() + 12 * 60 * 60 * 1000),
+    };
   }
 
   /**
@@ -268,12 +365,14 @@ export class AuthService {
 
       if (error) {
         console.error('Error validating session:', error);
-        return false;
+        // Sem rede: vale a sessão guardada neste aparelho
+        this.networkFailed = isNetworkError(error) || !navigator.onLine;
+        return this.networkFailed && !!this.restoreOfflineSession();
       }
 
       // Check if session exists and is not expired
       if (!session) {
-        return false;
+        return !navigator.onLine && !!this.restoreOfflineSession();
       }
 
       // Check expiration time
@@ -290,6 +389,10 @@ export class AuthService {
           return true;
         } catch (refreshError) {
           console.error('Failed to refresh expired session:', refreshError);
+          if (refreshError instanceof AuthenticationError && refreshError.code === 'NETWORK') {
+            this.networkFailed = true;
+            return !!this.restoreOfflineSession();
+          }
           return false;
         }
       }
@@ -317,9 +420,16 @@ export class AuthService {
    */
   async refreshSession(): Promise<AuthSession> {
     try {
+      if (!navigator.onLine) {
+        throw new AuthenticationError('Sem ligação à internet', 'NETWORK', 503);
+      }
+
       const { data, error } = await supabase.auth.refreshSession();
 
       if (error) {
+        if (isNetworkError(error)) {
+          throw new AuthenticationError('Sem ligação à internet', 'NETWORK', 503);
+        }
         throw new AuthenticationError(
           'Falha ao renovar a sessão',
           error.message,
@@ -372,12 +482,13 @@ export class AuthService {
     callback: (session: AuthSession | null) => void
   ): () => void {
     const { data: { subscription } } = supabase.auth.onAuthStateChange(
-      (_event, session) => {
+      (event, session) => {
         if (session) {
           callback(mapSupabaseSession(session));
-        } else {
+        } else if (event === 'SIGNED_OUT') {
           callback(null);
         }
+        // Outros eventos sem sessão (ex.: arranque sem internet) não terminam a sessão
       }
     );
 

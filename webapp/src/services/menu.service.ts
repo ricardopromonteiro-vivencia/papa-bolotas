@@ -12,6 +12,8 @@
 
 import { supabase } from '@/lib/supabase';
 import { db } from '@/lib/db';
+import { syncQueueService } from './sync-queue.service';
+import { syncService } from './sync.service';
 import { MenuItem, Category, CreateMenuItem, UpdateMenuItem } from '@/types';
 
 /**
@@ -107,7 +109,15 @@ export class MenuService {
   async getMenuItems(): Promise<MenuItem[]> {
     try {
       // Always read from local database first (offline-first)
-      const localItems = await db.menuItems.toArray();
+      // (os artigos desativados já não aparecem, tal como acontece com os dados do servidor)
+      const localItems = (await db.menuItems.toArray()).filter(item => item.isActive !== false);
+
+      // Com alterações por enviar (ex.: stock descontado sem internet) os dados locais são os certos:
+      // o servidor ainda não as tem e sobrepô-las faria o stock voltar atrás.
+      if (this.isOnline() && (await syncQueueService.hasUnsyncedItems())) {
+        syncService.requestSync();
+        return localItems;
+      }
 
       // If online, fetch from Supabase and sync
       if (this.isOnline()) {

@@ -10,10 +10,12 @@ import {
   PrinterState,
   Codepage,
   PaperWidth,
+  ProtocolSetting,
   ROLE_LABEL,
   TRANSPORT_LABEL,
 } from '@/lib/thermal-printer';
 import { buildTestTicket } from '@/lib/ticket';
+import type { CatDarkness } from '@/lib/cat-printer';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Button } from '@/components/ui/button';
@@ -133,15 +135,32 @@ export function PrinterStatusCard({ className }: { className?: string }) {
   const warning = paperWarning(customer) || paperWarning(kitchen);
   const anyOn = isOn(customer) || isOn(kitchen);
 
+  const [reconnecting, setReconnecting] = useState(false);
+  const [reconnectMessage, setReconnectMessage] = useState<string | null>(null);
+  // Impressoras lembradas que estão desligadas: oferece religar com um toque
+  const toReconnect = ([customer, kitchen] as const).filter(s => s.savedName && !isOn(s) && s.connection !== 'connecting');
+  const reconnectAll = async () => {
+    setReconnecting(true);
+    setReconnectMessage(null);
+    for (const s of toReconnect) {
+      try {
+        await printers[s.role].reconnectSaved();
+      } catch (err) {
+        const e = err as Error;
+        if (e?.name !== 'NotFoundError') setReconnectMessage(e?.message || 'Não foi possível religar');
+      }
+    }
+    setReconnecting(false);
+  };
+  const lastError = customer.error || kitchen.error;
   return (
-    <>
+    <div className={cn('min-w-0', className)}>
       <button
         type="button"
         onClick={() => setOpen(true)}
         className={cn(
-          'flex items-start gap-3 rounded-lg border bg-white px-3 py-2 text-left shadow-sm hover:bg-gray-50 transition-colors min-w-0',
-          warning && 'border-red-300',
-          className
+          'flex w-full items-start gap-3 rounded-lg border bg-white px-3 py-2 text-left shadow-sm hover:bg-gray-50 transition-colors min-w-0',
+          warning && 'border-red-300'
         )}
         title="Estado das impressoras"
       >
@@ -152,8 +171,26 @@ export function PrinterStatusCard({ className }: { className?: string }) {
           <StatusLine state={kitchen} />
         </div>
       </button>
+      {toReconnect.length > 0 && (
+        <div className="mt-1.5 space-y-1">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="w-full"
+            onClick={reconnectAll}
+            disabled={reconnecting}
+          >
+            {reconnecting ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <RefreshCw className="h-4 w-4 mr-2" />}
+            Religar impressora{toReconnect.length > 1 ? 's' : ''}
+          </Button>
+          {(reconnectMessage || lastError) && (
+            <p className="text-[11px] leading-tight text-amber-800">{reconnectMessage ?? lastError}</p>
+          )}
+        </div>
+      )}
       <PrinterDialog open={open} onOpenChange={setOpen} />
-    </>
+    </div>
   );
 }
 
@@ -304,6 +341,10 @@ function PrinterPanel({ role, open }: { role: PrinterRole; open: boolean }) {
         <Row label="Nome">{displayName(state)}</Row>
         {state.customName && state.deviceName && <Row label="Aparelho">{state.deviceName}</Row>}
         <Row label="Ligação">{state.transport ? TRANSPORT_LABEL[state.transport] : '—'}</Row>
+        {connected && state.protocol && (
+          <Row label="Linguagem">{state.protocol === 'cat' ? 'Imagem (mini impressora MX/GB)' : 'ESC/POS (talões)'}</Row>
+        )}
+        {connected && state.bleChannel && <Row label="Canal Bluetooth">{state.bleChannel}</Row>}
         <Row label="Papel">
           <span className={cn(paper?.paperOut && 'text-red-700', paper?.paperNearEnd && !paper.paperOut && 'text-amber-700')}>
             {paperText}
@@ -387,6 +428,40 @@ function PrinterPanel({ role, open }: { role: PrinterRole; open: boolean }) {
             />
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <Label htmlFor={`printer-protocol-${role}`}>Tipo de impressora</Label>
+              <select
+                id={`printer-protocol-${role}`}
+                className="w-full h-10 rounded-md border px-2 bg-white"
+                value={state.settings.protocol}
+                onChange={e => printer.updateSettings({ protocol: e.target.value as ProtocolSetting })}
+              >
+                <option value="auto">Automático (pelo nome)</option>
+                <option value="escpos">Talões ESC/POS (a maioria)</option>
+                <option value="cat">Mini impressora de imagem (MX10, MX11, GB01...)</option>
+              </select>
+            </div>
+            {(state.settings.protocol === 'cat' || state.protocol === 'cat') && (
+              <div className="space-y-1">
+                <Label htmlFor={`printer-darkness-${role}`}>Escuridão da impressão</Label>
+                <select
+                  id={`printer-darkness-${role}`}
+                  className="w-full h-10 rounded-md border px-2 bg-white"
+                  value={state.settings.darkness}
+                  onChange={e => printer.updateSettings({ darkness: e.target.value as CatDarkness })}
+                >
+                  <option value="light">Clara</option>
+                  <option value="normal">Normal</option>
+                  <option value="dark">Escura</option>
+                </select>
+              </div>
+            )}
+          </div>
+          <p className="text-xs text-gray-500">
+            As mini impressoras brancas (MX10, MX11...) não aceitam talões normais: só imagem. Em automático a app
+            reconhece-as pelo nome. Depois de mudar o tipo, desligue e volte a ligar a impressora.
+          </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1">
               <Label htmlFor={`printer-codepage-${role}`}>Caracteres</Label>

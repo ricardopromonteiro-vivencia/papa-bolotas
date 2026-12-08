@@ -112,6 +112,7 @@ export default function POSPage() {
             Tem de ser só um, porque o ref aponta sempre para a última instância montada. */}
         <div className="shrink-0 w-full md:w-80 xl:w-96 max-h-[55vh] md:max-h-none flex flex-col min-h-0 border-t md:border-t-0 md:border-l border-gray-200 bg-white">
           <OrderPanel
+            key={session.id}
             ref={orderPanelRef}
             sessionId={session.id}
             onOrderRegistered={() => setMenuRefresh(k => k + 1)}

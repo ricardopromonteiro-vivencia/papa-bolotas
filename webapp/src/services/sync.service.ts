@@ -11,8 +11,8 @@
  */
 
 import { syncQueueService } from './sync-queue.service';
-import { SyncQueueItem, SyncOperation, SyncState } from '@/types';
-import { supabase } from '@/lib/supabase';
+import { SyncQueueItem, SyncState } from '@/types';
+import { pushQueueItem, SyncPushError } from './sync-push';
 
 /**
  * Sync event types
@@ -184,6 +184,9 @@ export class SyncService {
         timestamp: new Date()
       });
 
+      // Itens que ficaram a meio (a página fechou durante o envio) voltam a pendentes
+      await syncQueueService.resetStuckSyncing();
+
       // Get all pending items
       const pendingItems = await syncQueueService.getPendingItems();
       
@@ -193,7 +196,10 @@ export class SyncService {
         syncQueueService.shouldRetry(item)
       );
 
-      const allItems = [...pendingItems, ...retryableItems];
+      // Ordem cronológica: a sessão tem de chegar antes dos pedidos, os pedidos antes das alterações
+      const allItems = [...pendingItems, ...retryableItems].sort(
+        (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+      );
 
       if (allItems.length === 0) {
         if (import.meta.env.DEV) {
@@ -232,7 +238,8 @@ export class SyncService {
           });
         } catch (error) {
           console.error(`Failed to sync item ${item.id}:`, error);
-          // Item is already marked as failed by syncItem
+          // Sem rede ou sem sessão: não vale a pena continuar; tenta-se na próxima vez
+          if (error instanceof SyncPushError && error.retryable) break;
         }
       }
 
@@ -273,121 +280,66 @@ export class SyncService {
 
   /**
    * Sync individual queue item
-   * 
+   *
    * @param item - Queue item to sync
+   * @throws SyncPushError. `retryable` indica falha de rede/sessão: o item volta a pendente
+   *         sem contar como tentativa falhada e a sincronização pára até haver ligação.
    */
   private async syncItem(item: SyncQueueItem): Promise<void> {
     try {
-      // Mark as syncing
       await syncQueueService.markAsSyncing(item.id);
-
-      // Perform sync operation based on entity type and operation
-      await this.performSyncOperation(item);
-
-      // Mark as synced
+      await pushQueueItem(item);
       await syncQueueService.markAsSynced(item.id);
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      
-      // Mark as failed with error
-      await syncQueueService.markAsFailed(item.id, errorMessage);
-      
+      const retryable = error instanceof SyncPushError && error.retryable;
+      if (retryable) {
+        await syncQueueService.resetToPending(item.id);
+      } else {
+        const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+        await syncQueueService.markAsFailed(item.id, errorMessage);
+      }
       throw error;
     }
   }
 
+
   /**
-   * Perform sync operation to Supabase
-   * 
-   * @param item - Queue item to sync
+   * Envia já o que estiver na fila e espera (até `timeoutMs`). Se já houver uma sincronização a
+   * decorrer, espera que termine e corre outra. Nunca falha: o que não chegar fica para depois.
    */
-  private async performSyncOperation(item: SyncQueueItem): Promise<void> {
-    const { entityType, operation, data } = item;
-
-    // Map entity types to Supabase tables
-    const tableMap: Record<string, string> = {
-      'menuItem': 'menu_items',
-      'order': 'orders',
-      'orderItem': 'order_items',
-      'session': 'sessions',
-      'stockAdjustment': 'stock_adjustments',
-      'auditLog': 'audit_logs'
-    };
-
-    const tableName = tableMap[entityType];
-
-    if (!tableName) {
-      throw new SyncServiceError(
-        `Unknown entity type: ${entityType}`,
-        'UNKNOWN_ENTITY_TYPE'
-      );
+  async flush(timeoutMs = 8000): Promise<void> {
+    if (!navigator.onLine) return;
+    const deadline = Date.now() + timeoutMs;
+    while (this.isSyncing && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 100));
     }
+    if (this.isSyncing) return;
+    await Promise.race([
+      this.syncNow().catch(() => 0),
+      new Promise(resolve => setTimeout(resolve, Math.max(0, deadline - Date.now()))),
+    ]);
+  }
+  private autoSyncTimer: ReturnType<typeof setInterval> | undefined;
 
-    // Perform operation
-    switch (operation) {
-      case SyncOperation.CREATE:
-        await this.syncCreate(tableName, data);
-        break;
-
-      case SyncOperation.UPDATE:
-        await this.syncUpdate(tableName, data);
-        break;
-
-      case SyncOperation.DELETE:
-        await this.syncDelete(tableName, data);
-        break;
-
-      default:
-        throw new SyncServiceError(
-          `Unknown operation: ${operation}`,
-          'UNKNOWN_OPERATION'
-        );
-    }
+  /** Pede uma sincronização sem esperar pelo resultado (ignora se offline ou já a sincronizar). */
+  requestSync(): void {
+    if (!navigator.onLine || this.isSyncing || !this.autoSyncEnabled) return;
+    this.syncNow().catch(err => console.warn('Sync request failed:', err));
   }
 
   /**
-   * Sync CREATE operation
+   * Sincroniza ao arrancar, quando a ligação volta, quando a app volta a ficar visível
+   * e de 20 em 20 segundos enquanto houver ligação.
    */
-  private async syncCreate(tableName: string, data: any): Promise<void> {
-    const { error } = await supabase
-      .from(tableName)
-      .insert(data);
-
-    if (error) {
-      throw new Error(`Supabase insert error: ${error.message}`);
-    }
+  startAutoSync(): void {
+    if (this.autoSyncTimer) return;
+    this.requestSync();
+    this.autoSyncTimer = setInterval(() => this.requestSync(), 20000);
+    window.addEventListener('online', () => this.requestSync());
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') this.requestSync();
+    });
   }
-
-  /**
-   * Sync UPDATE operation
-   */
-  private async syncUpdate(tableName: string, data: any): Promise<void> {
-    const { id, ...updateData } = data;
-
-    const { error } = await supabase
-      .from(tableName)
-      .update(updateData)
-      .eq('id', id);
-
-    if (error) {
-      throw new Error(`Supabase update error: ${error.message}`);
-    }
-  }
-
-  /**
-   * Sync DELETE operation
-   */
-  private async syncDelete(tableName: string, data: any): Promise<void> {
-    const { error } = await supabase
-      .from(tableName)
-      .delete()
-      .eq('id', data.id);
-
-    if (error) {
-      throw new Error(`Supabase delete error: ${error.message}`);
-    }
-  }
-
   /**
    * Enable or disable auto-sync
    */

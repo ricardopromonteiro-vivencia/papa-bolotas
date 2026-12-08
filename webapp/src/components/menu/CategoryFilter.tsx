@@ -62,10 +62,9 @@ export function CategoryFilter({
           <Button
             key={value || 'all'}
             variant={isSelected ? 'default' : 'outline'}
-            size="sm"
             onClick={() => onSelectCategory(value)}
             className={`
-              min-w-[80px]
+              min-w-[80px] h-11
               ${isSelected ? 'font-semibold' : ''}
             `}
             aria-pressed={isSelected}

@@ -14,6 +14,7 @@
 
 import type { Ticket } from './ticket';
 import { getLogoRaster, PAPER_DOTS, LOGO_WIDTH_FRACTION } from './escpos-image';
+import { buildCatJob, rasterizeTickets, isCatPrinterName, CAT_ENERGY, type CatDarkness } from './cat-printer';
 
 // ── Tipos mínimos de Web Serial / WebUSB / Web Bluetooth (não fazem parte do lib.dom) ──
 
@@ -52,11 +53,12 @@ interface USBLike extends EventTarget {
   getDevices(): Promise<USBDeviceLike[]>;
 }
 interface BleCharacteristicLike {
+  uuid?: string;
   properties: { write: boolean; writeWithoutResponse: boolean };
   writeValue(data: BufferSource): Promise<void>;
   writeValueWithoutResponse?(data: BufferSource): Promise<void>;
 }
-interface BleServiceLike { getCharacteristics(): Promise<BleCharacteristicLike[]> }
+interface BleServiceLike { uuid?: string; getCharacteristics(): Promise<BleCharacteristicLike[]> }
 interface BleServerLike { connected: boolean; getPrimaryServices(): Promise<BleServiceLike[]>; disconnect(): void }
 interface BleDeviceLike extends EventTarget {
   id: string;
@@ -65,7 +67,9 @@ interface BleDeviceLike extends EventTarget {
   watchAdvertisements?(options?: { signal?: AbortSignal }): Promise<void>;
 }
 interface BluetoothLike {
-  requestDevice(options: { acceptAllDevices: boolean; optionalServices: string[] }): Promise<BleDeviceLike>;
+  requestDevice(
+    options: { acceptAllDevices: true; optionalServices: string[] } | { filters: unknown[]; optionalServices: string[] }
+  ): Promise<BleDeviceLike>;
   getDevices?(): Promise<BleDeviceLike[]>;
 }
 type DeviceNavigator = Navigator & { serial?: SerialLike; usb?: USBLike; bluetooth?: BluetoothLike };
@@ -85,6 +89,9 @@ export const TRANSPORT_LABEL: Record<PrinterTransport, string> = {
 export type PrinterConnection = 'unsupported' | 'disconnected' | 'connecting' | 'connected' | 'printing' | 'error';
 export type Codepage = 'cp858' | 'cp850' | 'ascii';
 export type PaperWidth = 58 | 80;
+/** Linguagem da impressora: ESC/POS (talões normais) ou "cat" (mini impressoras MX/GB que só imprimem imagem) */
+export type PrinterProtocol = 'escpos' | 'cat';
+export type ProtocolSetting = 'auto' | PrinterProtocol;
 
 export interface PaperStatus {
   /** null = a impressora não respondeu ao pedido de estado */
@@ -100,6 +107,10 @@ export interface PrinterSettings {
   cutPaper: boolean;
   paperWidth: PaperWidth;
   printLogo: boolean;
+  /** 'auto' escolhe pelo nome da impressora (MX10, MX11, GB01...) */
+  protocol: ProtocolSetting;
+  /** Escuridão da impressão nas impressoras "cat" */
+  darkness: CatDarkness;
 }
 
 export interface PrinterState {
@@ -113,13 +124,33 @@ export interface PrinterState {
   deviceName?: string;
   /** Nome dado pelo utilizador nas definições */
   customName: string;
+  /** Nome da última impressora usada (lembrada neste aparelho), mesmo que agora esteja desligada */
+  savedName?: string;
   error?: string;
   paper?: PaperStatus;
   lastPrint?: { at: Date; ok: boolean; message?: string };
   settings: PrinterSettings;
+  /** Linguagem em uso na impressora ligada */
+  protocol?: PrinterProtocol;
+  /** Canal Bluetooth usado (serviço/característica), para diagnóstico */
+  bleChannel?: string;
 }
 
-const DEFAULT_SETTINGS: PrinterSettings = { baudRate: 9600, codepage: 'cp858', cutPaper: true, paperWidth: 58, printLogo: true };
+const DEFAULT_SETTINGS: PrinterSettings = {
+  baudRate: 9600,
+  codepage: 'cp858',
+  cutPaper: true,
+  paperWidth: 58,
+  printLogo: true,
+  protocol: 'auto',
+  darkness: 'normal',
+};
+
+/** Linguagem a usar: a escolhida nas definições ou, em automático, a que o nome da impressora indica. */
+export function resolveProtocol(setting: ProtocolSetting, deviceName: string | undefined): PrinterProtocol {
+  if (setting !== 'auto') return setting;
+  return isCatPrinterName(deviceName) ? 'cat' : 'escpos';
+}
 
 // localStorage pode não existir (testes) ou estar bloqueado (navegação privada): nunca rebentar
 const storage = {
@@ -230,6 +261,7 @@ const BLE_SERVICES = [
   '0000ffe0-0000-1000-8000-00805f9b34fb',
   '0000fee7-0000-1000-8000-00805f9b34fb',
   '0000ae30-0000-1000-8000-00805f9b34fb',
+  '0000af30-0000-1000-8000-00805f9b34fb',
 ];
 // Perfil de porta série Bluetooth (SPP), para a ligação por porta série a impressoras Bluetooth clássicas
 const SPP_UUID = '00001101-0000-1000-8000-00805f9b34fb';
@@ -252,6 +284,8 @@ interface SavedDevice {
   fingerprint: string;
   /** posição na lista de portas série autorizadas (desempata impressoras iguais) */
   index?: number;
+  /** nome do aparelho, para mostrar e para filtrar a escolha no Bluetooth */
+  name?: string;
 }
 
 type Listener = (state: PrinterState) => void;
@@ -289,6 +323,12 @@ class ThermalPrinter {
       supportsBluetooth,
       connection: supportsSerial || supportsUsb || supportsBluetooth ? 'disconnected' : 'unsupported',
       customName: storage.get(this.key('name')) || '',
+      savedName: (() => {
+        try {
+          const s = JSON.parse(storage.get(this.key('device')) || 'null') as SavedDevice | null;
+          return s ? s.name || 'Impressora guardada' : undefined;
+        } catch { return undefined; }
+      })(),
       settings,
     };
 
@@ -396,6 +436,7 @@ class ThermalPrinter {
 
   private save(device: SavedDevice) {
     storage.set(this.key('device'), JSON.stringify(device));
+    this.set({ savedName: device.name || 'Impressora guardada' });
   }
 
   /** Tenta ligar ao aparelho já autorizado anteriormente (sem pedir ao utilizador). */
@@ -414,19 +455,48 @@ class ThermalPrinter {
           const devices = await this.nav.usb.getDevices();
           const device = devices.find(d => !claimed.has(d) && usbFingerprint(d) === saved.fingerprint);
           if (device) await this.openUsb(device);
-        } else if (saved.transport === 'bluetooth' && this.nav.bluetooth?.getDevices) {
+        } else if (saved.transport === 'bluetooth') {
+          if (!this.nav.bluetooth?.getDevices) {
+            this.set({
+              error:
+                'Este browser não lembra impressoras Bluetooth entre visitas. Toque em "Religar" para a escolher de novo, ' +
+                'ou ative chrome://flags/#enable-web-bluetooth-new-permissions-backend no Chrome.',
+            });
+            return;
+          }
           const devices = await this.nav.bluetooth.getDevices();
           const device = devices.find(d => d.id === saved.fingerprint && !claimed.has(d));
           if (device) await this.openSavedBluetooth(device);
+          else this.set({ error: 'O browser já não tem permissão para esta impressora Bluetooth. Toque em "Religar" para a escolher de novo.' });
         }
         if (this.isConnected()) this.reconnectAttempts = 0;
       } catch (err) {
         console.warn(`Printer (${this.role}) auto-reconnect failed:`, err);
+        this.set({ error: `Não foi possível religar automaticamente: ${(err as Error).message}` });
       }
     };
     const next = reconnectChain.then(run, run);
     reconnectChain = next.catch(() => undefined);
     return next;
+  }
+
+  /**
+   * Religa à última impressora usada. Tem de ser chamado num clique: se o browser já não se lembra do
+   * aparelho Bluetooth, abre a escolha só com a impressora guardada (um toque).
+   */
+  async reconnectSaved(): Promise<void> {
+    const saved = this.saved();
+    if (!saved || this.isConnected()) return;
+    await this.autoReconnect();
+    if (this.isConnected() || saved.transport !== 'bluetooth') return;
+    if (!this.nav.bluetooth) throw new Error('Este browser não suporta Bluetooth. Use o Chrome ou o Edge.');
+    const device = await this.nav.bluetooth.requestDevice(
+      saved.name && saved.name !== 'Impressora Bluetooth'
+        ? { filters: [{ name: saved.name }], optionalServices: BLE_SERVICES }
+        : { acceptAllDevices: true, optionalServices: BLE_SERVICES }
+    );
+    await this.disconnect();
+    await this.openBluetooth(device);
   }
 
   /** Bluetooth BLE (tablets Android e computadores). Tem de ser chamado num clique. */
@@ -468,13 +538,13 @@ class ThermalPrinter {
     this.statusQueryUnsupported = false;
     const info = port.getInfo();
     const ports = (await this.nav.serial?.getPorts()) ?? [];
-    this.save({ transport: 'serial', fingerprint: serialFingerprint(info), index: ports.indexOf(port) });
+    this.save({ transport: 'serial', fingerprint: serialFingerprint(info), index: ports.indexOf(port), name: this.state.customName || 'Porta série' });
     const deviceName = info.bluetoothServiceClassId !== undefined
       ? 'Impressora Bluetooth (porta série)'
       : info.usbVendorId !== undefined
       ? `Porta série USB ${hex4(info.usbVendorId)}:${hex4(info.usbProductId)}`
       : 'Porta série (COM)';
-    this.set({ connection: 'connected', transport: 'serial', deviceName, error: undefined });
+    this.set({ connection: 'connected', transport: 'serial', deviceName, protocol: resolveProtocol(this.state.settings.protocol, undefined), error: undefined });
     this.checkStatus().catch(() => undefined);
   }
 
@@ -508,10 +578,10 @@ class ThermalPrinter {
     }
     this.usbDevice = device;
     this.statusQueryUnsupported = this.usbIn < 0;
-    this.save({ transport: 'usb', fingerprint: usbFingerprint(device) });
+    this.save({ transport: 'usb', fingerprint: usbFingerprint(device), name: device.productName || 'Impressora USB' });
     const deviceName = [device.manufacturerName, device.productName].filter(Boolean).join(' ') ||
       `Aparelho USB ${hex4(device.vendorId)}:${hex4(device.productId)}`;
-    this.set({ connection: 'connected', transport: 'usb', deviceName, error: undefined });
+    this.set({ connection: 'connected', transport: 'usb', deviceName, protocol: resolveProtocol(this.state.settings.protocol, undefined), error: undefined });
     this.checkStatus().catch(() => undefined);
   }
 
@@ -524,11 +594,19 @@ class ThermalPrinter {
       if (!server) throw new Error('A impressora não respondeu. Confirme que está ligada e perto do aparelho');
 
       let target: BleCharacteristicLike | null = null;
+      let channel = '';
+      const isCat = resolveProtocol(this.state.settings.protocol, device.name) === 'cat';
       for (const service of await server.getPrimaryServices()) {
         const chars = await service.getCharacteristics();
-        target = chars.find(c => c.properties.writeWithoutResponse || c.properties.write) ?? null;
-        if (target) break;
+        // As impressoras "cat" recebem tudo na característica 0xAE01 do serviço 0xAE30
+        const preferred = isCat ? chars.find(c => c.uuid?.startsWith('0000ae01')) : undefined;
+        target = preferred ?? chars.find(c => c.properties.writeWithoutResponse || c.properties.write) ?? null;
+        if (target) {
+          channel = `${(service.uuid ?? '?').slice(4, 8)}/${(target.uuid ?? '?').slice(4, 8)}`;
+          break;
+        }
       }
+      this.state = { ...this.state, bleChannel: channel };
       if (!target) {
         server.disconnect();
         throw new Error(
@@ -552,11 +630,12 @@ class ThermalPrinter {
     }
     this.bleDevice = device;
     this.statusQueryUnsupported = true; // as impressoras BLE raramente devolvem estado
-    this.save({ transport: 'bluetooth', fingerprint: device.id });
+    this.save({ transport: 'bluetooth', fingerprint: device.id, name: device.name || 'Impressora Bluetooth' });
     this.set({
       connection: 'connected',
       transport: 'bluetooth',
       deviceName: device.name || 'Impressora Bluetooth',
+      protocol: resolveProtocol(this.state.settings.protocol, device.name),
       error: undefined,
       paper: undefined,
     });
@@ -583,7 +662,7 @@ class ThermalPrinter {
     }
     if (port || usb || ble) {
       storage.remove(this.key('device'));
-      this.set({ connection: 'disconnected', transport: undefined, deviceName: undefined, paper: undefined, error: undefined });
+      this.set({ savedName: undefined, connection: 'disconnected', transport: undefined, deviceName: undefined, paper: undefined, error: undefined });
     }
   }
 
@@ -595,7 +674,12 @@ class ThermalPrinter {
   async updateSettings(patch: Partial<PrinterSettings>) {
     const settings = { ...this.state.settings, ...patch };
     storage.set(this.key('settings'), JSON.stringify(settings));
-    this.set({ settings });
+    this.set({
+      settings,
+      protocol: this.isConnected()
+        ? resolveProtocol(settings.protocol, this.state.transport === 'bluetooth' ? this.state.deviceName : undefined)
+        : this.state.protocol,
+    });
     // A velocidade só se aplica ao abrir a porta: volta a abrir
     if (patch.baudRate !== undefined && this.serialPort) {
       const port = this.serialPort;
@@ -611,7 +695,7 @@ class ThermalPrinter {
     return run;
   }
 
-  private async write(bytes: Uint8Array) {
+  private async write(bytes: Uint8Array, pacing?: { chunk: number; delayMs: number }) {
     if (this.serialPort?.writable) {
       const writer = this.serialPort.writable.getWriter();
       try {
@@ -628,11 +712,11 @@ class ThermalPrinter {
       const ch = this.bleChar;
       const noResponse = ch.properties.writeWithoutResponse && !!ch.writeValueWithoutResponse;
       for (let i = 0; i < bytes.length; ) {
-        const chunk = bytes.slice(i, i + this.bleChunk);
+        const chunk = bytes.slice(i, i + Math.min(this.bleChunk, pacing?.chunk ?? this.bleChunk));
         try {
           if (noResponse) {
             await ch.writeValueWithoutResponse!(chunk);
-            await sleep(15); // dá tempo à impressora para esvaziar o buffer
+            await sleep(pacing?.delayMs ?? 15); // dá tempo à impressora para esvaziar o buffer
           } else {
             await ch.writeValue(chunk);
           }
@@ -709,11 +793,16 @@ class ThermalPrinter {
   /** Imprime um ou mais talões seguidos (com corte entre eles, se ativo). */
   async printTickets(tickets: Ticket[]): Promise<void> {
     if (!this.isConnected()) throw new Error('Nenhuma impressora ligada');
-    const bytes = await renderTickets(tickets, this.state.settings);
+    const settings = this.state.settings;
+    const cat = resolveProtocol(settings.protocol, this.state.transport === 'bluetooth' ? this.state.deviceName : undefined) === 'cat';
+    // Impressoras "cat": o talão vai como imagem, em pacotes pequenos e com pausas (o buffer delas é pequeno)
+    const bytes = cat
+      ? buildCatJob(await rasterizeTickets(tickets, { printLogo: settings.printLogo }), { energy: CAT_ENERGY[settings.darkness] })
+      : await renderTickets(tickets, settings);
     await this.exclusive(async () => {
       this.set({ connection: 'printing' });
       try {
-        await this.write(bytes);
+        await this.write(bytes, cat ? { chunk: 168, delayMs: 25 } : undefined);
         this.set({ connection: 'connected', lastPrint: { at: new Date(), ok: true } });
       } catch (err) {
         const message = (err as Error).message || String(err);

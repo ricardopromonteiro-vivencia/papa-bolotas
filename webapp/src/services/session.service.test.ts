@@ -1,590 +1,188 @@
 /**
  * Session Service Tests
- * 
- * Tests for session management including creation, closure, and statistics
+ *
+ * O serviço é offline-first: a sessão e os pedidos ficam na base de dados local (IndexedDB) e o
+ * envio para o Supabase passa pela fila de sincronização. Estes testes correm sem internet.
  */
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { SessionService, SessionError } from './session.service';
-import { supabase } from '@/lib/supabase';
-import type { Session, SalesReport } from '@/types';
-
-// Mock Supabase
 vi.mock('@/lib/supabase', () => ({
   supabase: {
-    from: vi.fn(),
+    from: () => {
+      throw new Error('Sem internet: não devia ir ao servidor');
+    },
   },
 }));
 
-describe('SessionService', () => {
+import { SessionService, SessionError } from './session.service';
+import { db } from '@/lib/db';
+import { syncQueueService } from './sync-queue.service';
+import type { Order } from '@/types';
+
+function setOnline(value: boolean) {
+  Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => value });
+}
+
+const baseOrder = (over: Partial<Order>): Order => ({
+  id: crypto.randomUUID(),
+  orderNumber: 1,
+  sessionId: 's',
+  total: 0,
+  isComplimentary: false,
+  isCancelled: false,
+  items: [],
+  createdAt: new Date(),
+  version: 1,
+  ...over,
+});
+
+async function addOrder(order: Order) {
+  const { items, ...row } = order;
+  await db.orders.add({ ...row, items: [] } as Order);
+  for (const item of items) await db.orderItems.add(item);
+}
+
+describe('SessionService (offline-first)', () => {
   let service: SessionService;
-  let mockFrom: any;
-  let mockSelect: any;
-  let mockInsert: any;
-  let mockUpdate: any;
-  let mockEq: any;
-  let mockOrder: any;
-  let mockLimit: any;
-  let mockSingle: any;
-  let mockMaybeSingle: any;
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    setOnline(false);
+    await db.clearAll();
     service = new SessionService();
-
-    // Reset mocks
-    vi.clearAllMocks();
-
-    // Setup mock chain - create fresh instances for each test
-    mockSingle = vi.fn().mockResolvedValue({ data: null, error: null });
-    mockMaybeSingle = vi.fn().mockResolvedValue({ data: null, error: null });
-    mockLimit = vi.fn(() => Promise.resolve({ data: [], error: null }));
-    mockOrder = vi.fn(() => ({ 
-      limit: mockLimit,
-      single: mockSingle,
-    }));
-    mockEq = vi.fn(() => ({ 
-      single: mockSingle,
-      maybeSingle: mockMaybeSingle,
-      eq: mockEq,
-      order: mockOrder,
-      limit: mockLimit,
-      select: mockSelect,
-    }));
-    mockSelect = vi.fn(() => ({ 
-      eq: mockEq,
-      single: mockSingle,
-      order: mockOrder,
-      limit: mockLimit,
-    }));
-    mockInsert = vi.fn(() => ({ select: mockSelect }));
-    mockUpdate = vi.fn(() => ({ eq: mockEq, select: mockSelect }));
-
-    mockFrom = vi.fn(() => ({
-      select: mockSelect,
-      insert: mockInsert,
-      update: mockUpdate,
-    }));
-
-    (supabase.from as any) = mockFrom;
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
+  afterEach(() => setOnline(true));
 
   describe('startSession', () => {
-    it('should create a new session successfully', async () => {
-      const userId = 'user-123';
-      const mockSessionData = {
-        id: 'session-1',
-        user_id: userId,
-        started_at: new Date().toISOString(),
-        is_active: true,
-        version: 1,
-      };
-
-      // Mock the complete chain for startSession (which calls getActiveSession first)
-      mockFrom.mockImplementation((table: string) => {
-        if (table === 'sessions') {
-          return {
-            select: vi.fn(() => ({
-              eq: vi.fn(() => ({
-                eq: vi.fn(() => ({
-                  order: vi.fn(() => ({
-                    limit: vi.fn(() => ({
-                      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
-                    }))
-                  }))
-                }))
-              }))
-            })),
-            insert: vi.fn(() => ({
-              select: vi.fn(() => ({
-                single: vi.fn().mockResolvedValue({ data: mockSessionData, error: null })
-              }))
-            }))
-          };
-        }
-        return { select: mockSelect, insert: mockInsert };
-      });
-
-      const result = await service.startSession(userId);
-
-      expect(result).toMatchObject({
-        id: 'session-1',
-        userId: userId,
-        isActive: true,
-        version: 1,
-      });
-      expect(result.startedAt).toBeInstanceOf(Date);
+    it('creates an active session locally and queues it for sync', async () => {
+      const session = await service.startSession('user-1');
+      expect(session).toMatchObject({ userId: 'user-1', isActive: true, version: 1 });
+      expect(session.startedAt).toBeInstanceOf(Date);
+      expect(await db.sessions.get(session.id)).toBeTruthy();
+      const queued = await syncQueueService.getPendingItems();
+      expect(queued).toHaveLength(1);
+      expect(queued[0]).toMatchObject({ entityType: 'sessions', entityId: session.id, operation: 'create' });
     });
 
-    it('should return existing active session if one exists', async () => {
-      const userId = 'user-123';
-      const mockExistingSession = {
-        id: 'session-existing',
-        user_id: userId,
-        started_at: new Date().toISOString(),
-        is_active: true,
-        version: 1,
-      };
-
-      // Mock existing active session
-      mockFrom.mockImplementation(() => ({
-        select: vi.fn(() => ({
-          eq: vi.fn(() => ({
-            eq: vi.fn(() => ({
-              order: vi.fn(() => ({
-                limit: vi.fn(() => ({
-                  maybeSingle: vi.fn().mockResolvedValue({ data: mockExistingSession, error: null })
-                }))
-              }))
-            }))
-          }))
-        }))
-      }));
-
-      const result = await service.startSession(userId);
-
-      expect(result.id).toBe('session-existing');
+    it('returns the existing active session instead of creating another', async () => {
+      const first = await service.startSession('user-1');
+      const second = await service.startSession('user-1');
+      expect(second.id).toBe(first.id);
+      expect(await db.sessions.count()).toBe(1);
     });
 
-    it('should throw error for empty userId', async () => {
+    it('requires a user id', async () => {
       await expect(service.startSession('')).rejects.toThrow(SessionError);
-      await expect(service.startSession('')).rejects.toThrow('User ID is required');
-    });
-
-    it('should handle database errors during creation', async () => {
-      const userId = 'user-123';
-
-      // Reset mockFrom to provide proper chain for getActiveSession
-      mockFrom.mockImplementation((table: string) => {
-        if (table === 'sessions') {
-          return {
-            select: vi.fn(() => ({
-              eq: vi.fn(() => ({
-                eq: vi.fn(() => ({
-                  order: vi.fn(() => ({
-                    limit: vi.fn(() => ({
-                      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
-                    }))
-                  }))
-                }))
-              }))
-            })),
-            insert: vi.fn(() => ({
-              select: vi.fn(() => ({
-                single: vi.fn().mockResolvedValue({ 
-                  data: null, 
-                  error: { message: 'Database connection failed' } 
-                })
-              }))
-            }))
-          };
-        }
-        return { select: mockSelect, insert: mockInsert, update: mockUpdate };
-      });
-
-      await expect(service.startSession(userId)).rejects.toThrow(SessionError);
-      await expect(service.startSession(userId)).rejects.toThrow('Failed to start session');
     });
   });
 
   describe('endSession', () => {
-    it('should end session successfully with cash reconciliation', async () => {
-      const sessionId = 'session-1';
-      const actualCash = 150.50;
-      const mockSession = {
-        id: sessionId,
-        user_id: 'user-123',
-        started_at: new Date().toISOString(),
-        is_active: true,
-        version: 1,
-      };
+    it('closes the session and reconciles cash', async () => {
+      const session = await service.startSession('user-1');
+      await addOrder(baseOrder({ sessionId: session.id, total: 10 }));
+      await addOrder(baseOrder({ sessionId: session.id, orderNumber: 2, total: 5 }));
 
-      const mockOrders = [
-        { total: 50.00 },
-        { total: 75.25 },
-        { total: 25.00 },
-      ];
+      const closed = await service.endSession(session.id, 12);
+      expect(closed).toMatchObject({ isActive: false, expectedCash: 15, actualCash: 12, discrepancy: -3, version: 2 });
+      expect(closed.endedAt).toBeInstanceOf(Date);
+      expect((await db.sessions.get(session.id))?.isActive).toBe(false);
+      const ops = (await syncQueueService.getPendingItems()).map(i => i.operation);
+      expect(ops).toEqual(['create', 'update']);
+    });
 
-      const mockUpdatedSession = {
-        ...mockSession,
-        ended_at: new Date().toISOString(),
-        is_active: false,
-        expected_cash: 150.25,
-        actual_cash: actualCash,
-        discrepancy: 0.25,
-      };
+    it('subtracts the card (Multibanco) total from the expected cash', async () => {
+      const session = await service.startSession('user-1');
+      await addOrder(baseOrder({ sessionId: session.id, total: 20 }));
+      const closed = await service.endSession(session.id, 8, 12);
+      expect(closed).toMatchObject({ expectedCash: 8, actualCash: 8, discrepancy: 0 });
+    });
 
-      // Mock the complete chain for different calls
-      mockFrom.mockImplementation((table: string) => {
-        if (table === 'sessions') {
-          // First call: getSession
-          const getSessionCall = {
-            select: vi.fn(() => ({
-              eq: vi.fn(() => ({
-                single: vi.fn().mockResolvedValue({ data: mockSession, error: null })
-              }))
-            })),
-            update: vi.fn(() => ({
-              eq: vi.fn(() => ({
-                select: vi.fn(() => ({
-                  single: vi.fn().mockResolvedValue({ data: mockUpdatedSession, error: null })
-                }))
-              }))
-            }))
-          };
-          return getSessionCall;
-        }
-        if (table === 'orders') {
-          // calculateExpectedCash call
-          return {
-            select: vi.fn(() => ({
-              eq: vi.fn(() => ({
-                eq: vi.fn(() => ({
-                  eq: vi.fn().mockResolvedValue({ data: mockOrders, error: null })
-                }))
-              }))
-            }))
-          };
-        }
-        return { select: mockSelect, insert: mockInsert, update: mockUpdate };
+    it('ignores cancelled and complimentary orders in the expected cash', async () => {
+      const session = await service.startSession('user-1');
+      await addOrder(baseOrder({ sessionId: session.id, total: 10 }));
+      await addOrder(baseOrder({ sessionId: session.id, orderNumber: 2, total: 0, isComplimentary: true }));
+      await addOrder(baseOrder({ sessionId: session.id, orderNumber: 3, total: 0, isCancelled: true }));
+      const closed = await service.endSession(session.id, 10);
+      expect(closed.expectedCash).toBe(10);
+    });
+
+    it('rejects invalid cash, invalid card total and closed sessions', async () => {
+      const session = await service.startSession('user-1');
+      await expect(service.endSession(session.id, -1)).rejects.toMatchObject({ code: 'INVALID_CASH' });
+      await expect(service.endSession(session.id, 0, -5)).rejects.toMatchObject({ code: 'INVALID_CARD_TOTAL' });
+      await expect(service.endSession(session.id, 0, 5)).rejects.toMatchObject({ code: 'CARD_TOTAL_TOO_HIGH' });
+      await service.endSession(session.id, 0);
+      await expect(service.endSession(session.id, 0)).rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+    });
+  });
+
+  describe('getSession / getActiveSession / getUserSessions', () => {
+    it('reads sessions from the local database', async () => {
+      const session = await service.startSession('user-1');
+      expect(await service.getSession(session.id)).toMatchObject({ id: session.id });
+      expect(await service.getActiveSession('user-1')).toMatchObject({ id: session.id });
+      expect(await service.getActiveSession('other-user')).toBeNull();
+      expect(await service.getUserSessions('user-1')).toHaveLength(1);
+    });
+
+    it('does not find a closed session as active', async () => {
+      const session = await service.startSession('user-1');
+      await service.endSession(session.id, 0);
+      expect(await service.getActiveSession('user-1')).toBeNull();
+      const [closed] = await service.getUserSessions('user-1');
+      expect(closed.isActive).toBe(false);
+    });
+
+    it('throws NOT_FOUND for an unknown session while offline', async () => {
+      await expect(service.getSession('nope')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    });
+
+    it('returns the most recent sessions first, up to the limit', async () => {
+      const older = await service.startSession('user-1');
+      await service.endSession(older.id, 0);
+      await new Promise(r => setTimeout(r, 5));
+      const newer = await service.startSession('user-1');
+      const list = await service.getUserSessions('user-1', 1);
+      expect(list.map(s => s.id)).toEqual([newer.id]);
+    });
+  });
+
+  describe('getSessionStatistics / getSessionOrderDetails', () => {
+    it('calculates revenue, counts and items sold from local orders', async () => {
+      const session = await service.startSession('user-1');
+      const item = (n: string, q: number, p: number) => ({
+        id: crypto.randomUUID(), orderId: '', menuItemId: 'm', menuItemName: n, quantity: q, unitPrice: p, subtotal: q * p,
       });
+      const o1 = baseOrder({ sessionId: session.id, total: 9 });
+      o1.items = [{ ...item('Ovos Rotos', 1, 9), orderId: o1.id }];
+      const o2 = baseOrder({ sessionId: session.id, orderNumber: 2, total: 2 });
+      o2.items = [{ ...item('Água', 2, 1), orderId: o2.id }];
+      const o3 = baseOrder({ sessionId: session.id, orderNumber: 3, total: 0, isComplimentary: true });
+      o3.items = [{ ...item('Água', 1, 1), orderId: o3.id }];
+      const o4 = baseOrder({ sessionId: session.id, orderNumber: 4, total: 0, isCancelled: true });
+      o4.items = [{ ...item('Café', 1, 1), orderId: o4.id }];
+      for (const o of [o1, o2, o3, o4]) await addOrder(o);
 
-      const result = await service.endSession(sessionId, actualCash);
+      const stats = await service.getSessionStatistics(session.id);
+      expect(stats).toMatchObject({ totalRevenue: 11, completedOrders: 2, complimentaryOrders: 1, cancelledOrders: 1 });
+      expect(stats.itemsSold).toEqual(
+        expect.arrayContaining([
+          { itemName: 'Ovos Rotos', quantity: 1, subtotal: 9 },
+          { itemName: 'Água', quantity: 3, subtotal: 3 },
+        ])
+      );
+      expect(stats.itemsSold.find(i => i.itemName === 'Café')).toBeUndefined();
 
-      expect(result.isActive).toBe(false);
-      expect(result.endedAt).toBeInstanceOf(Date);
-      expect(result.expectedCash).toBe(150.25);
-      expect(result.actualCash).toBe(150.50);
-      expect(result.discrepancy).toBe(0.25);
+      const details = await service.getSessionOrderDetails(session.id);
+      expect(details.map(o => o.orderNumber)).toEqual([1, 2, 3, 4]);
+      expect(details[0].items).toHaveLength(1);
     });
 
-    it('should throw error for empty sessionId', async () => {
-      await expect(service.endSession('', 100)).rejects.toThrow(SessionError);
-      await expect(service.endSession('', 100)).rejects.toThrow('Session ID is required');
-    });
-
-    it('should throw error for negative actualCash', async () => {
-      await expect(service.endSession('session-1', -50)).rejects.toThrow(SessionError);
-      await expect(service.endSession('session-1', -50)).rejects.toThrow('Actual cash cannot be negative');
-    });
-
-    it('should throw error if session is already closed', async () => {
-      const sessionId = 'session-1';
-      const mockClosedSession = {
-        id: sessionId,
-        user_id: 'user-123',
-        started_at: new Date().toISOString(),
-        ended_at: new Date().toISOString(),
-        is_active: false,
-        version: 1,
-      };
-
-      mockFrom.mockImplementation(() => ({
-        select: vi.fn(() => ({
-          eq: vi.fn(() => ({
-            single: vi.fn().mockResolvedValue({ data: mockClosedSession, error: null })
-          }))
-        }))
-      }));
-
-      await expect(service.endSession(sessionId, 100)).rejects.toThrow(SessionError);
-      await expect(service.endSession(sessionId, 100)).rejects.toThrow('Session is already closed');
-    });
-  });
-
-  describe('getSession', () => {
-    it('should retrieve session by ID', async () => {
-      const sessionId = 'session-1';
-      const mockSession = {
-        id: sessionId,
-        user_id: 'user-123',
-        started_at: new Date().toISOString(),
-        is_active: true,
-        version: 1,
-      };
-
-      mockSingle.mockResolvedValueOnce({ data: mockSession, error: null });
-
-      const result = await service.getSession(sessionId);
-
-      expect(result.id).toBe(sessionId);
-      expect(result.userId).toBe('user-123');
-      expect(result.isActive).toBe(true);
-    });
-
-    it('should throw error for empty sessionId', async () => {
-      await expect(service.getSession('')).rejects.toThrow(SessionError);
-      await expect(service.getSession('')).rejects.toThrow('Session ID is required');
-    });
-
-    it('should throw error if session not found', async () => {
-      mockFrom.mockImplementation(() => ({
-        select: vi.fn(() => ({
-          eq: vi.fn(() => ({
-            single: vi.fn().mockResolvedValue({ 
-              data: null, 
-              error: { code: 'PGRST116', message: 'Not found' } 
-            })
-          }))
-        }))
-      }));
-
-      await expect(service.getSession('non-existent')).rejects.toThrow(SessionError);
-      await expect(service.getSession('non-existent')).rejects.toThrow('Session not found');
-    });
-  });
-
-  describe('getActiveSession', () => {
-    it('should retrieve active session for user', async () => {
-      const userId = 'user-123';
-      const mockSession = {
-        id: 'session-active',
-        user_id: userId,
-        started_at: new Date().toISOString(),
-        is_active: true,
-        version: 1,
-      };
-
-      mockFrom.mockImplementation(() => ({
-        select: vi.fn(() => ({
-          eq: vi.fn(() => ({
-            eq: vi.fn(() => ({
-              order: vi.fn(() => ({
-                limit: vi.fn(() => ({
-                  maybeSingle: vi.fn().mockResolvedValue({ data: mockSession, error: null })
-                }))
-              }))
-            }))
-          }))
-        }))
-      }));
-
-      const result = await service.getActiveSession(userId);
-
-      expect(result).not.toBeNull();
-      expect(result?.id).toBe('session-active');
-      expect(result?.isActive).toBe(true);
-    });
-
-    it('should return null if no active session exists', async () => {
-      mockFrom.mockImplementation(() => ({
-        select: vi.fn(() => ({
-          eq: vi.fn(() => ({
-            eq: vi.fn(() => ({
-              order: vi.fn(() => ({
-                limit: vi.fn(() => ({
-                  maybeSingle: vi.fn().mockResolvedValue({ data: null, error: null })
-                }))
-              }))
-            }))
-          }))
-        }))
-      }));
-
-      const result = await service.getActiveSession('user-123');
-
-      expect(result).toBeNull();
-    });
-
-    it('should throw error for empty userId', async () => {
-      await expect(service.getActiveSession('')).rejects.toThrow(SessionError);
-      await expect(service.getActiveSession('')).rejects.toThrow('User ID is required');
-    });
-  });
-
-  describe('getUserSessions', () => {
-    it('should retrieve all sessions for a user', async () => {
-      const userId = 'user-123';
-      const mockSessions = [
-        {
-          id: 'session-1',
-          user_id: userId,
-          started_at: new Date().toISOString(),
-          is_active: false,
-          version: 1,
-        },
-        {
-          id: 'session-2',
-          user_id: userId,
-          started_at: new Date().toISOString(),
-          is_active: true,
-          version: 1,
-        },
-      ];
-
-      mockLimit.mockResolvedValueOnce({ data: mockSessions, error: null });
-
-      const result = await service.getUserSessions(userId);
-
-      expect(result).toHaveLength(2);
-      expect(result[0].id).toBe('session-1');
-      expect(result[1].id).toBe('session-2');
-    });
-
-    it('should respect limit parameter', async () => {
-      const userId = 'user-123';
-
-      mockLimit.mockResolvedValueOnce({ data: [], error: null });
-
-      await service.getUserSessions(userId, 10);
-
-      expect(mockLimit).toHaveBeenCalledWith(10);
-    });
-
-    it('should throw error for empty userId', async () => {
-      await expect(service.getUserSessions('')).rejects.toThrow(SessionError);
-      await expect(service.getUserSessions('')).rejects.toThrow('User ID is required');
-    });
-
-    it('should return empty array if no sessions found', async () => {
-      mockLimit.mockResolvedValueOnce({ data: [], error: null });
-
-      const result = await service.getUserSessions('user-123');
-
-      expect(result).toEqual([]);
-    });
-  });
-
-  describe('getSessionStatistics', () => {
-    it('should calculate session statistics correctly', async () => {
-      const sessionId = 'session-1';
-      const mockSession = {
-        id: sessionId,
-        user_id: 'user-123',
-        started_at: new Date('2024-01-01T09:00:00Z').toISOString(),
-        ended_at: new Date('2024-01-01T17:00:00Z').toISOString(),
-        is_active: false,
-        version: 1,
-      };
-
-      const mockOrders = [
-        {
-          id: 'order-1',
-          total: 50.00,
-          is_complimentary: false,
-          is_cancelled: false,
-          created_at: new Date().toISOString(),
-          order_items: [
-            { menu_item_name: 'Sandes Leitão', quantity: 2, subtotal: 30.00 },
-            { menu_item_name: 'Coca-Cola', quantity: 2, subtotal: 20.00 },
-          ],
-        },
-        {
-          id: 'order-2',
-          total: 0.00,
-          is_complimentary: true,
-          is_cancelled: false,
-          created_at: new Date().toISOString(),
-          order_items: [
-            { menu_item_name: 'Café', quantity: 1, subtotal: 0.00 },
-          ],
-        },
-        {
-          id: 'order-3',
-          total: 0.00,
-          is_complimentary: false,
-          is_cancelled: true,
-          created_at: new Date().toISOString(),
-          order_items: [
-            { menu_item_name: 'Batatas Fritas', quantity: 1, subtotal: 15.00 },
-          ],
-        },
-        {
-          id: 'order-4',
-          total: 75.25,
-          is_complimentary: false,
-          is_cancelled: false,
-          created_at: new Date().toISOString(),
-          order_items: [
-            { menu_item_name: 'Sandes Leitão', quantity: 1, subtotal: 15.00 },
-            { menu_item_name: 'Tábua Mista', quantity: 1, subtotal: 60.25 },
-          ],
-        },
-      ];
-
-      // Mock the chain for getSession and getOrders
-      mockFrom.mockImplementation((table: string) => {
-        if (table === 'sessions') {
-          return {
-            select: vi.fn(() => ({
-              eq: vi.fn(() => ({
-                single: vi.fn().mockResolvedValue({ data: mockSession, error: null })
-              }))
-            }))
-          };
-        }
-        if (table === 'orders') {
-          return {
-            select: vi.fn(() => ({
-              eq: vi.fn().mockResolvedValue({ data: mockOrders, error: null })
-            }))
-          };
-        }
-        return { select: mockSelect };
+    it('returns zeros for a session without orders', async () => {
+      const session = await service.startSession('user-1');
+      expect(await service.getSessionStatistics(session.id)).toMatchObject({
+        totalRevenue: 0, completedOrders: 0, complimentaryOrders: 0, cancelledOrders: 0, itemsSold: [],
       });
-
-      const result = await service.getSessionStatistics(sessionId);
-
-      expect(result.sessionId).toBe(sessionId);
-      expect(result.totalRevenue).toBe(125.25); // 50 + 75.25
-      expect(result.completedOrders).toBe(2);
-      expect(result.complimentaryOrders).toBe(1);
-      expect(result.cancelledOrders).toBe(1);
-      expect(result.itemsSold).toHaveLength(4); // 4 unique items (Sandes, Coca-Cola, Café, Tábua - excluding cancelled Batatas)
-      
-      // Check item aggregation
-      const sandesItem = result.itemsSold.find(item => item.itemName === 'Sandes Leitão');
-      expect(sandesItem).toBeDefined();
-      expect(sandesItem?.quantity).toBe(3); // 2 + 1
-      expect(sandesItem?.subtotal).toBe(45.00); // 30 + 15
-    });
-
-    it('should throw error for empty sessionId', async () => {
-      await expect(service.getSessionStatistics('')).rejects.toThrow(SessionError);
-      await expect(service.getSessionStatistics('')).rejects.toThrow('Session ID is required');
-    });
-
-    it('should handle session with no orders', async () => {
-      const sessionId = 'session-empty';
-      const mockSession = {
-        id: sessionId,
-        user_id: 'user-123',
-        started_at: new Date().toISOString(),
-        is_active: true,
-        version: 1,
-      };
-
-      // Mock the chain for getSession and getOrders
-      mockFrom.mockImplementation((table: string) => {
-        if (table === 'sessions') {
-          return {
-            select: vi.fn(() => ({
-              eq: vi.fn(() => ({
-                single: vi.fn().mockResolvedValue({ data: mockSession, error: null })
-              }))
-            }))
-          };
-        }
-        if (table === 'orders') {
-          return {
-            select: vi.fn(() => ({
-              eq: vi.fn().mockResolvedValue({ data: [], error: null })
-            }))
-          };
-        }
-        return { select: mockSelect };
-      });
-
-      const result = await service.getSessionStatistics(sessionId);
-
-      expect(result.totalRevenue).toBe(0);
-      expect(result.completedOrders).toBe(0);
-      expect(result.complimentaryOrders).toBe(0);
-      expect(result.cancelledOrders).toBe(0);
-      expect(result.itemsSold).toEqual([]);
     });
   });
 });

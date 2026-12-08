@@ -16,6 +16,8 @@
 
 import { supabase } from '@/lib/supabase';
 import { db } from '@/lib/db';
+import { syncQueueService } from './sync-queue.service';
+import { syncService } from './sync.service';
 import { 
   StockLevel,
   StockAdjustment,
@@ -308,6 +310,12 @@ export class StockService {
         currentLevel: item.stockLevel,
         lastAdjustedAt: item.updatedAt,
       }));
+
+      // Com alterações por enviar os dados locais são os certos (o servidor ainda não as tem)
+      if (this.isOnline() && (await syncQueueService.hasUnsyncedItems('menu_items'))) {
+        syncService.requestSync();
+        return stockLevels;
+      }
 
       // If online, verify with Supabase and sync if needed
       if (this.isOnline()) {

@@ -135,6 +135,31 @@ export class SyncQueueService {
   }
 
   /**
+   * Itens que ficaram "a sincronizar" porque a página foi fechada a meio do envio
+   * voltam a pendentes (senão nunca mais seriam enviados).
+   */
+  async resetStuckSyncing(): Promise<void> {
+    await db.syncQueue
+      .where('status')
+      .equals(SyncStatus.SYNCING)
+      .modify({ status: SyncStatus.PENDING });
+  }
+
+  /**
+   * Há alterações locais por enviar? (pendentes, a meio ou falhadas)
+   * Enquanto houver, os dados do servidor não devem sobrepor os locais.
+   */
+  async hasUnsyncedItems(entityType?: string): Promise<boolean> {
+    try {
+      const statuses = [SyncStatus.PENDING, SyncStatus.SYNCING, SyncStatus.FAILED];
+      const items = await db.syncQueue.where('status').anyOf(statuses).toArray();
+      return entityType ? items.some(i => i.entityType === entityType) : items.length > 0;
+    } catch {
+      // Se a fila não puder ser lida, não bloqueia a leitura dos dados do servidor
+      return false;
+    }
+  }
+  /**
    * Mark sync queue item as syncing
    * 
    * @param itemId - Queue item ID

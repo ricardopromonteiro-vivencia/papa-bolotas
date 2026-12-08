@@ -19,13 +19,67 @@
  * - 6.2: Decrement stock for complimentary
  */
 
-import { useState, forwardRef, useImperativeHandle } from 'react';
+import { useState, useEffect, forwardRef, useImperativeHandle } from 'react';
 import { Order, OrderItem, MenuItem, isItemAvailable, tracksStock } from '@/types';
 import { orderService } from '@/services';
 import { printOrderTickets } from '@/lib/print-receipt';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
-import { Gift, Printer, Trash2, X } from 'lucide-react';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Gift, Pencil, Printer, Trash2, X } from 'lucide-react';
+
+/** Linha do pedido em curso: guarda o preço de tabela para mostrar o desconto e poder repô-lo */
+type DraftItem = Omit<OrderItem, 'id' | 'orderId'> & { originalPrice: number };
+
+/** Remove o campo só usado no ecrã antes de enviar para o serviço de pedidos */
+const toOrderItems = (items: DraftItem[]): Omit<OrderItem, 'id' | 'orderId'>[] =>
+  items.map(({ originalPrice: _originalPrice, ...item }) => item);
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+// O pedido em curso fica guardado neste aparelho (por sessão), para sobreviver a atualizar a página
+const draftKey = (sessionId: string) => `papa-bolotas.orderDraft.${sessionId}`;
+
+interface StoredDraft {
+  items: DraftItem[];
+  observations: string;
+}
+
+const isDraftItem = (i: unknown): i is DraftItem => {
+  const d = i as Partial<DraftItem> | null;
+  return (
+    !!d &&
+    typeof d.menuItemId === 'string' &&
+    typeof d.menuItemName === 'string' &&
+    typeof d.quantity === 'number' &&
+    typeof d.unitPrice === 'number' &&
+    typeof d.subtotal === 'number' &&
+    typeof d.originalPrice === 'number'
+  );
+};
+
+function loadDraft(sessionId: string): StoredDraft {
+  try {
+    const raw = localStorage.getItem(draftKey(sessionId));
+    if (!raw) return { items: [], observations: '' };
+    const parsed = JSON.parse(raw) as Partial<StoredDraft>;
+    return {
+      items: Array.isArray(parsed.items) ? parsed.items.filter(isDraftItem) : [],
+      observations: typeof parsed.observations === 'string' ? parsed.observations : '',
+    };
+  } catch {
+    return { items: [], observations: '' };
+  }
+}
+
+function saveDraft(sessionId: string, draft: StoredDraft) {
+  try {
+    if (draft.items.length === 0 && !draft.observations) localStorage.removeItem(draftKey(sessionId));
+    else localStorage.setItem(draftKey(sessionId), JSON.stringify(draft));
+  } catch { /* armazenamento indisponível: o pedido só fica em memória */ }
+}
 
 interface OrderPanelProps {
   /** Current session ID */
@@ -44,8 +98,16 @@ export interface OrderPanelRef {
 export const OrderPanel = forwardRef<OrderPanelRef, OrderPanelProps>(
   ({ sessionId, onOrderRegistered }, ref) => {
   // Current order state
-  const [currentItems, setCurrentItems] = useState<Omit<OrderItem, 'id' | 'orderId'>[]>([]);
-  const [observations, setObservations] = useState('');
+  const [currentItems, setCurrentItems] = useState<DraftItem[]>(() => loadDraft(sessionId).items);
+  // Linha cujo preço está a ser alterado (índice) e valor escrito na janela
+  const [priceEditIndex, setPriceEditIndex] = useState<number | null>(null);
+  const [priceInput, setPriceInput] = useState('');
+  const [observations, setObservations] = useState(() => loadDraft(sessionId).observations);
+
+  // Guarda o pedido em curso sempre que muda
+  useEffect(() => {
+    saveDraft(sessionId, { items: currentItems, observations });
+  }, [sessionId, currentItems, observations]);
   
   // UI state
   const [isRegistering, setIsRegistering] = useState(false);
@@ -93,12 +155,13 @@ export const OrderPanel = forwardRef<OrderPanelRef, OrderPanelProps>(
 
     const subtotal = menuItem.price * quantity;
     
-    const newItem: Omit<OrderItem, 'id' | 'orderId'> = {
+    const newItem: DraftItem = {
       menuItemId: menuItem.id,
       menuItemName: menuItem.name,
       quantity,
       unitPrice: menuItem.price,
       subtotal,
+      originalPrice: menuItem.price,
     };
 
     setCurrentItems(prev => [...prev, newItem]);
@@ -110,6 +173,27 @@ export const OrderPanel = forwardRef<OrderPanelRef, OrderPanelProps>(
    * Remove item from order
    * Requirement: 5.5 - Remove items from order
    */
+  const openPriceEditor = (index: number) => {
+    if (isRegistering) return;
+    setPriceEditIndex(index);
+    setPriceInput(currentItems[index]?.unitPrice.toFixed(2) ?? '');
+  };
+
+  const parsedPrice = parseFloat(priceInput.replace(',', '.'));
+  const priceIsValid = Number.isFinite(parsedPrice) && parsedPrice >= 0;
+
+  /** Aplica o novo preço unitário à linha e recalcula o subtotal (e, por isso, o total) */
+  const applyPrice = (value: number) => {
+    if (priceEditIndex === null || !Number.isFinite(value) || value < 0) return;
+    const unitPrice = round2(value);
+    setCurrentItems(prev =>
+      prev.map((item, i) =>
+        i === priceEditIndex ? { ...item, unitPrice, subtotal: round2(unitPrice * item.quantity) } : item
+      )
+    );
+    setPriceEditIndex(null);
+  };
+
   const removeItem = (index: number) => {
     setCurrentItems(prev => prev.filter((_, i) => i !== index));
     setError(null);
@@ -149,7 +233,7 @@ export const OrderPanel = forwardRef<OrderPanelRef, OrderPanelProps>(
       // Create order
       const order = await orderService.createOrder(
         sessionId,
-        currentItems,
+        toOrderItems(currentItems),
         observations || undefined
       );
 
@@ -216,7 +300,7 @@ export const OrderPanel = forwardRef<OrderPanelRef, OrderPanelProps>(
       // Create order
       const order = await orderService.createOrder(
         sessionId,
-        currentItems,
+        toOrderItems(currentItems),
         observations || undefined
       );
 
@@ -285,17 +369,36 @@ export const OrderPanel = forwardRef<OrderPanelRef, OrderPanelProps>(
               key={index}
               className="flex items-center justify-between p-3 bg-gray-50 rounded"
             >
-              <div className="flex-1">
-                <p className="font-medium">{item.menuItemName}</p>
-                <p className="text-sm text-gray-600">
-                  {item.quantity} x €{item.unitPrice.toFixed(2)}
+              <button
+                type="button"
+                onClick={() => openPriceEditor(index)}
+                disabled={isRegistering}
+                className="flex-1 min-w-0 text-left rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-400"
+                title="Tocar para alterar o preço"
+                aria-label={`Alterar o preço de ${item.menuItemName}`}
+              >
+                <p className="font-medium flex items-center gap-1.5">
+                  <span className="truncate">{item.menuItemName}</span>
+                  <Pencil className="h-3 w-3 shrink-0 text-gray-400" aria-hidden="true" />
                 </p>
-              </div>
+                <p className="text-sm text-gray-600">
+                  {item.quantity} x{' '}
+                  {item.unitPrice !== item.originalPrice ? (
+                    <>
+                      <span className="line-through text-gray-400">€{item.originalPrice.toFixed(2)}</span>{' '}
+                      <span className="font-medium text-orange-600">€{item.unitPrice.toFixed(2)}</span>
+                    </>
+                  ) : (
+                    <>€{item.unitPrice.toFixed(2)}</>
+                  )}
+                </p>
+              </button>
               <div className="flex items-center gap-3">
                 <p className="font-semibold">€{item.subtotal.toFixed(2)}</p>
                 <Button
                   variant="ghost"
-                  size="sm"
+                  size="icon"
+                  className="h-11 w-11"
                   onClick={() => removeItem(index)}
                   disabled={isRegistering}
                 >
@@ -348,12 +451,12 @@ export const OrderPanel = forwardRef<OrderPanelRef, OrderPanelProps>(
 
       {/* Botões: empilhados quando o painel é estreito, lado a lado quando há espaço
           (container query: depende da largura do painel, não do ecrã) */}
-      <div className="grid grid-cols-3 md:grid-cols-1 gap-2">
+      <div className="grid grid-cols-3 md:grid-cols-2 gap-2">
         <Button
           onClick={() => handleRegisterOrder(false)}
           disabled={!hasItems || isRegistering}
           size="lg"
-          className="w-full h-auto min-h-11 py-2 px-2 text-xs md:text-sm whitespace-normal leading-tight"
+          className="md:col-span-2 md:text-base w-full h-auto min-h-11 py-2 px-2 text-xs md:text-sm whitespace-normal leading-tight"
         >
           {pendingAction === 'order' ? 'A registar...' : 'Registar Pedido'}
         </Button>
@@ -381,6 +484,75 @@ export const OrderPanel = forwardRef<OrderPanelRef, OrderPanelProps>(
         </Button>
       </div>
       </div>
+
+      {/* Janela para alterar o preço de um artigo do pedido */}
+      <Dialog open={priceEditIndex !== null} onOpenChange={open => { if (!open) setPriceEditIndex(null); }}>
+        <DialogContent className="max-w-sm">
+          {priceEditIndex !== null && currentItems[priceEditIndex] && (() => {
+            const item = currentItems[priceEditIndex];
+            return (
+              <form
+                onSubmit={e => { e.preventDefault(); if (priceIsValid) applyPrice(parsedPrice); }}
+                className="space-y-4"
+              >
+                <DialogHeader>
+                  <DialogTitle>Preço de {item.menuItemName}</DialogTitle>
+                  <DialogDescription>
+                    Preço normal: €{item.originalPrice.toFixed(2)}. O total do pedido é recalculado.
+                  </DialogDescription>
+                </DialogHeader>
+                <div className="space-y-2">
+                  <Label htmlFor="item-price">Preço (€)</Label>
+                  <Input
+                    id="item-price"
+                    type="number"
+                    inputMode="decimal"
+                    step="0.01"
+                    min="0"
+                    autoFocus
+                    onFocus={e => e.target.select()}
+                    value={priceInput}
+                    onChange={e => setPriceInput(e.target.value)}
+                    className="text-xl font-semibold"
+                  />
+                  {!priceIsValid && priceInput !== '' && (
+                    <p className="text-xs text-red-600">Introduza um valor igual ou superior a 0.</p>
+                  )}
+                </div>
+                <div className="grid grid-cols-4 gap-2">
+                  {[10, 20, 50].map(pct => (
+                    <Button
+                      key={pct}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setPriceInput((item.originalPrice * (1 - pct / 100)).toFixed(2))}
+                    >
+                      −{pct}%
+                    </Button>
+                  ))}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setPriceInput(item.originalPrice.toFixed(2))}
+                  >
+                    Normal
+                  </Button>
+                </div>
+                <DialogFooter className="gap-2">
+                  <Button type="button" variant="outline" onClick={() => setPriceEditIndex(null)}>
+                    Cancelar
+                  </Button>
+                  <Button type="submit" disabled={!priceIsValid}>
+                    Aplicar
+                  </Button>
+                </DialogFooter>
+              </form>
+            );
+          })()}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 });

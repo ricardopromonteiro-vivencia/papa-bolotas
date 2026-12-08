@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "app.netlify.papablotas.twa",
+      "sha256_cert_fingerprints": [
+        "57:9C:27:B8:03:62:4A:3B:E9:59:AE:D8:8B:10:9F:35:4B:BC:8F:31:8A:3B:4E:1A:15:5C:C2:D9:AF:76:3B:F4"
+      ]
+    }
+  }
+]

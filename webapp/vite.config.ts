@@ -49,7 +49,8 @@ export default defineConfig(({ command, mode }) => {
         display: 'standalone',
         scope: '/',
         start_url: '/',
-        orientation: 'any',
+        // Sem "orientation": o Android 8.0 fecha logo as apps instaladas (WebAPK) que pedem uma orientação.
+        // Sem este campo a app continua a rodar livremente (é o comportamento por omissão).
         categories: ['business', 'productivity', 'finance'],
         lang: 'pt-PT',
         dir: 'ltr',

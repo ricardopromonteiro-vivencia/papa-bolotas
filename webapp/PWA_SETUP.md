@@ -44,7 +44,7 @@ The web app manifest (`manifest.json`) is generated inline in `vite.config.ts` w
 - **Short Name**: Papa Bolotas
 - **Theme Color**: #2563eb (blue)
 - **Display Mode**: standalone (fullscreen app experience)
-- **Orientation**: any (supports portrait and landscape)
+- **Orientation**: not set on purpose (free rotation). Setting "any" makes installed apps close on launch on Android 8.0 (Huawei MediaPad T5).
 - **Language**: pt-PT (Portuguese)
 - **Categories**: business, productivity, finance
 
